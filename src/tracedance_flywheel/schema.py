@@ -252,6 +252,7 @@ class BehaviorSpec(BaseModel):
     cut_contract: str
     rubric: list[RubricLevel] = Field(default_factory=list)
     source: Literal["catalog", "synthesized"] = "catalog"
+    keywords: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -274,9 +275,121 @@ class ConfirmedEvent(BaseModel):
     spec_id: str
     event_index: int
     confirmed: bool
+    source_violated: Optional[bool] = None
     confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     evidence_quote: str = ""
     reasoning: str = ""
+    usage: Optional[TokenUsage] = None
+
+
+class CatalogMatchResult(BaseModel):
+    """Result of repeated independent voting catalog matching."""
+
+    query: str
+    status: Literal["matched", "no_match", "rejected"]
+    composition: Literal["single", "and", "or"] = "single"
+    matched_spec_ids: list[str] = Field(default_factory=list)
+    trace_constraints: dict[str, Any] = Field(default_factory=dict)
+    rejection_reason: Optional[str] = None
+    family_votes: list[dict[str, Any]] = Field(default_factory=list)
+    equivalence_votes: list[dict[str, Any]] = Field(default_factory=list)
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class AnchorReviewResult(BaseModel):
+    """Combined static AST audit and Reviewer Model inspection result."""
+
+    ast_ok: bool
+    ast_errors: list[str] = Field(default_factory=list)
+    reviewer_approved: bool = False
+    reviewer_feedback: str = ""
+    issues: list[str] = Field(default_factory=list)
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class SynthesisIterationRecord(BaseModel):
+    """Audit record for one round of the Anchor Synthesis Loop."""
+
+    round_index: int
+    spec_id: str = ""
+    frame: Optional[BehaviorFrame] = None
+    ast_ok: bool = False
+    ast_errors: list[str] = Field(default_factory=list)
+    reviewer_approved: bool = False
+    reviewer_feedback: str = ""
+    runtime_error: Optional[str] = None
+    total_candidate_hits: int = 0
+    matched_sessions: int = 0
+    sampled_hits: int = 0
+    confirmed_hits: int = 0
+    confirmed_sessions: int = 0
+    confirmation_rate: float = 0.0
+    accepted: bool = False
+    feedback_to_strong_model: str = ""
+
+
+class SynthesisResult(BaseModel):
+    """Final outcome of the Anchor Synthesis Loop."""
+
+    query: str
+    accepted: bool
+    spec: Optional[BehaviorSpec] = None
+    saved_path: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    rounds: list[SynthesisIterationRecord] = Field(default_factory=list)
+    final_confirmation_rate: float = 0.0
+    confirmed_hits: list[ConfirmedEvent] = Field(default_factory=list)
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class MiningReport(BaseModel):
+    """End-to-end report for one M2 mining invocation."""
+
+    query: str
+    mode: Literal["catalog", "synthesized", "direct_spec", "rejected"]
+    composition: Literal["single", "and", "or"] = "single"
+    spec_ids: list[str] = Field(default_factory=list)
+    specs: list[BehaviorSpec] = Field(default_factory=list)
+    trace_constraints: dict[str, Any] = Field(default_factory=dict)
+    rejection_reason: Optional[str] = None
+    sessions_scanned: int = 0
+    sessions_after_constraints: int = 0
+    candidate_hits: list[CandidateHit] = Field(default_factory=list)
+    confirmed_events: list[ConfirmedEvent] = Field(default_factory=list)
+    anchor_elapsed_ms: int = 0
+    match_result: Optional[CatalogMatchResult] = None
+    synthesis_result: Optional[SynthesisResult] = None
+    total_usage: TokenUsage = Field(default_factory=TokenUsage)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class EfficiencyStrategyMetrics(BaseModel):
+    """Retrieval efficiency metrics for one strategy (Figure 4a comparison)."""
+
+    strategy: Literal["anchor_and_confirm", "keyword_and_confirm", "full_llm_scan"]
+    sessions_scanned: int = 0
+    candidates_evaluated: int = 0
+    confirmed_events: int = 0
+    confirmed_sessions: int = 0
+    precision: float = 0.0
+    llm_calls: int = 0
+    total_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    elapsed_ms: int = 0
+    confirmed_per_10k_tokens: float = 0.0
+    cost_per_confirmed_usd: Optional[float] = None
+    budget_curve: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EfficiencyComparisonReport(BaseModel):
+    """Side-by-side comparison of Anchor-and-Confirm vs Keyword+Confirm vs Full LLM Scan."""
+
+    spec_id: str
+    spec_name: str
+    corpus_sessions: int
+    token_budget: int
+    strategies: list[EfficiencyStrategyMetrics] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
 
 
 class BenchmarkInstance(BaseModel):

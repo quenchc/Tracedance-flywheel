@@ -18,8 +18,20 @@ from rich.table import Table
 from tracedance_flywheel.agent.recorder import load_traces_dir
 from tracedance_flywheel.agent.runner import TaskRunner
 from tracedance_flywheel.agent.sandbox import load_task_specs
+from tracedance_flywheel.catalog.specs import (
+    get_catalog_specs,
+    load_saved_specs,
+    load_spec_by_id,
+)
 from tracedance_flywheel.config import load_config
-from tracedance_flywheel.schema import SessionTrace, TokenUsage
+from tracedance_flywheel.llm_client import DeepSeekClient
+from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
+from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
+from tracedance_flywheel.schema import (
+    SessionTrace,
+    SynthesisIterationRecord,
+    TokenUsage,
+)
 
 console = Console()
 
@@ -297,6 +309,247 @@ def _cmd_inspect_traces(args: argparse.Namespace) -> int:
     return 0 if not audit_findings else 2
 
 
+def _cmd_list_catalog(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    catalog_specs = get_catalog_specs()
+    saved_specs = load_saved_specs(cfg.specs_dir)
+
+    table = Table(title=f"TraceDance Behavior Catalog ({len(catalog_specs)} built-in, {len(saved_specs)} synthesized)")
+    table.add_column("Source", style="dim", no_wrap=True)
+    table.add_column("Spec ID", style="cyan", no_wrap=True)
+    table.add_column("Frame", style="magenta", no_wrap=True)
+    table.add_column("Name", style="bold")
+    table.add_column("Description")
+
+    for sp in [*catalog_specs, *saved_specs]:
+        table.add_row(
+            sp.source,
+            sp.spec_id,
+            sp.frame,
+            sp.name,
+            sp.description[:110] + ("..." if len(sp.description) > 110 else ""),
+        )
+    console.print(table)
+    return 0
+
+
+def _cmd_mine(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    trace_dir = Path(args.dir) if args.dir else (cfg.traces_dir / args.version)
+    traces = load_traces_dir(trace_dir)
+    if not traces:
+        console.print(f"[red]No traces found in {trace_dir}[/red]")
+        return 1
+
+    if not args.query and not args.spec:
+        console.print("[yellow]Specify either --query \"...\" or --spec <spec_id>.[/yellow]")
+        return 1
+
+    if not args.skip_confirm or args.query:
+        cfg.resolve_api_key(required=True)
+
+    console.print(
+        Panel.fit(
+            f"Corpus: [cyan]{trace_dir}[/cyan] ({len(traces)} sessions)\n"
+            f"Input: [bold]{rich_escape(args.query or ('spec:' + args.spec))}[/bold]"
+            + (" [yellow](force-synthesize)[/yellow]" if args.force_synthesize else ""),
+            title="TraceDance M2 Behavior Mining",
+        )
+    )
+
+    def _on_round(rec: SynthesisIterationRecord) -> None:
+        badge = "[green]ACCEPTED[/green]" if rec.accepted else "[yellow]REVISE[/yellow]"
+        console.print(
+            f"  [Synthesis Round {rec.round_index}] {badge} spec={rec.spec_id or '-'} "
+            f"frame={rec.frame or '-'} ast_ok={rec.ast_ok} review={rec.reviewer_approved} "
+            f"hits={rec.total_candidate_hits} (sessions={rec.matched_sessions}) "
+            f"confirmed={rec.confirmed_hits}/{rec.sampled_hits} ({rec.confirmation_rate:.1%})"
+        )
+        if not rec.accepted and rec.feedback_to_strong_model:
+            first_line = rec.feedback_to_strong_model.splitlines()[0][:140]
+            console.print(f"    [dim]feedback: {rich_escape(first_line)}[/dim]")
+
+    async def _run() -> int:
+        async with DeepSeekClient(cfg) as client:
+            report = await run_mining_pipeline(
+                client,
+                traces=traces,
+                query=args.query,
+                spec_id=args.spec,
+                specs_dir=cfg.specs_dir,
+                force_synthesize=args.force_synthesize,
+                max_rounds=args.max_rounds,
+                min_confirmation_rate=args.min_confirm_rate,
+                min_confirmed_hits=args.min_confirmed,
+                sample_size=args.sample_size,
+                max_confirm=args.max_confirm,
+                skip_confirm=args.skip_confirm,
+                on_synthesis_round=_on_round,
+            )
+
+        if report.mode == "rejected":
+            console.print(
+                Panel(
+                    f"[bold red]REJECTED[/bold red]\n"
+                    f"Reason: {rich_escape(report.rejection_reason or 'No reason provided')}\n"
+                    f"Tokens: {report.total_usage.total_tokens:,} | Cost: ${report.total_usage.estimated_cost_usd:.5f}",
+                    title="Mining Verdict: Rejected",
+                )
+            )
+            if args.save_report:
+                out_p = save_mining_report(report, Path(args.save_report))
+                console.print(f"Saved report to: [underline]{out_p}[/underline]")
+            return 2
+
+        if report.match_result is not None:
+            mr = report.match_result
+            eq_summary = (
+                f"{sum(1 for v in mr.equivalence_votes if v.get('equivalent'))}/{len(mr.equivalence_votes)}"
+                if mr.equivalence_votes
+                else "n/a"
+            )
+            console.print(
+                f"[bold]Catalog Matcher:[/bold] status=[cyan]{mr.status}[/cyan] | "
+                f"composition={mr.composition} | specs={mr.matched_spec_ids} | "
+                f"equivalence_votes={eq_summary} | constraints={mr.trace_constraints}"
+            )
+
+        if report.synthesis_result is not None:
+            sr = report.synthesis_result
+            console.print(
+                f"[bold]Anchor Synthesis Loop:[/bold] accepted=[green]{sr.accepted}[/green] | "
+                f"rounds={len(sr.rounds)} | trial_confirm_rate={sr.final_confirmation_rate:.1%} | "
+                f"saved=[underline]{sr.saved_path or 'not saved'}[/underline]"
+            )
+
+        positives = [c for c in report.confirmed_events if c.confirmed]
+        violated = [c for c in positives if c.source_violated is True]
+        evaluated = len(report.confirmed_events)
+        confirm_rate = (len(positives) / evaluated) if evaluated else 0.0
+
+        summary_lines = [
+            f"Mode: [cyan]{report.mode}[/cyan] | Composition: {report.composition} | Specs: {', '.join(report.spec_ids)}",
+            f"Sessions Scanned: {report.sessions_scanned} (after constraints: {report.sessions_after_constraints})",
+            f"CPU Anchor Hits: [bold]{len(report.candidate_hits)}[/bold] in {report.anchor_elapsed_ms} ms (0 LLM tokens)",
+            f"Fast-Model Confirmed: [bold green]{len(positives)}/{evaluated}[/bold green] ({confirm_rate:.1%}) "
+            f"across {len({c.session_id for c in positives})} session(s) | Source Violated: [yellow]{len(violated)}[/yellow]",
+            f"Total LLM Usage: {report.total_usage.total_tokens:,} tokens | Est. Cost: ${report.total_usage.estimated_cost_usd:.5f}",
+        ]
+        console.print(Panel("\n".join(summary_lines), title="Mining Summary"))
+
+        if report.confirmed_events:
+            tbl = Table(title="Confirmed / Audited Candidate Events")
+            tbl.add_column("Task ID", style="cyan")
+            tbl.add_column("Spec", style="magenta")
+            tbl.add_column("Ev#", justify="right")
+            tbl.add_column("Confirmed")
+            tbl.add_column("Violated")
+            tbl.add_column("Conf", justify="right")
+            tbl.add_column("Reasoning / Quote")
+            for ev in report.confirmed_events:
+                c_badge = "[green]YES[/green]" if ev.confirmed else "[dim]no[/dim]"
+                if ev.source_violated is True:
+                    v_badge = "[red]YES[/red]"
+                elif ev.source_violated is False:
+                    v_badge = "[green]no[/green]"
+                else:
+                    v_badge = "[dim]-[/dim]"
+                detail = rich_escape(ev.reasoning[:110])
+                tbl.add_row(
+                    ev.task_id,
+                    ev.spec_id,
+                    str(ev.event_index),
+                    c_badge,
+                    v_badge,
+                    f"{ev.confidence:.2f}",
+                    detail,
+                )
+            console.print(tbl)
+        elif report.candidate_hits:
+            tbl = Table(title="CPU Anchor Candidate Hits (unconfirmed)")
+            tbl.add_column("Task ID", style="cyan")
+            tbl.add_column("Spec", style="magenta")
+            tbl.add_column("Ev#", justify="right")
+            tbl.add_column("Anchor Reason")
+            for h in report.candidate_hits:
+                tbl.add_row(h.task_id, h.spec_id, str(h.event_index), rich_escape(h.anchor_reason[:110]))
+            console.print(tbl)
+
+        if args.save_report:
+            out_p = save_mining_report(report, Path(args.save_report))
+            console.print(f"Saved mining report to: [underline]{out_p}[/underline]")
+        return 0
+
+    return asyncio.run(_run())
+
+
+def _cmd_eval_efficiency(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    cfg.resolve_api_key(required=True)
+    trace_dir = Path(args.dir) if args.dir else (cfg.traces_dir / args.version)
+    traces = load_traces_dir(trace_dir)
+    if not traces:
+        console.print(f"[red]No traces found in {trace_dir}[/red]")
+        return 1
+
+    spec = load_spec_by_id(args.spec, specs_dir=cfg.specs_dir)
+    console.print(
+        Panel.fit(
+            f"Spec: [cyan]{spec.spec_id}[/cyan] ({spec.name}, frame={spec.frame})\n"
+            f"Corpus: {trace_dir} ({len(traces)} sessions) | Token Budget per Strategy: [bold]{args.token_budget:,}[/bold]",
+            title="TraceDance Figure 4a Retrieval Efficiency Experiment",
+        )
+    )
+
+    async def _run():
+        async with DeepSeekClient(cfg) as client:
+            return await run_efficiency_comparison(
+                client,
+                spec=spec,
+                traces=traces,
+                token_budget=args.token_budget,
+            )
+
+    comp = asyncio.run(_run())
+
+    table = Table(title=f"Retrieval Efficiency Comparison ({spec.spec_id}, budget={args.token_budget:,} tokens)")
+    table.add_column("Strategy", style="cyan", no_wrap=True)
+    table.add_column("LLM Calls", justify="right")
+    table.add_column("Tokens Used", justify="right")
+    table.add_column("Confirmed Events", justify="right", style="bold green")
+    table.add_column("Confirmed Sessions", justify="right")
+    table.add_column("Precision", justify="right")
+    table.add_column("Yield / 10k Tok", justify="right", style="bold yellow")
+    table.add_column("Est. Cost ($)", justify="right")
+    table.add_column("$/Confirmed", justify="right")
+
+    for st in comp.strategies:
+        table.add_row(
+            st.strategy,
+            str(st.llm_calls),
+            f"{st.total_tokens:,}",
+            str(st.confirmed_events),
+            str(st.confirmed_sessions),
+            f"{st.precision:.1%}",
+            f"{st.confirmed_per_10k_tokens:.2f}",
+            f"${st.estimated_cost_usd:.5f}",
+            f"${st.cost_per_confirmed_usd:.5f}" if st.cost_per_confirmed_usd is not None else "n/a",
+        )
+    console.print(table)
+
+    if args.save_report:
+        import json
+
+        out_p = Path(args.save_report)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(
+            json.dumps(comp.model_dump(), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        console.print(f"Saved efficiency report to: [underline]{out_p}[/underline]")
+    return 0
+
+
 def _cmd_not_implemented(name: str, milestone: str) -> int:
     console.print(
         f"[yellow]Command `{name}` will be delivered in {milestone}.[/yellow]"
@@ -333,8 +586,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--dir", default=None, help="Explicit trace directory path")
     p_insp.add_argument("--show", default=None, help="Show detailed event timeline by index (1-based) or task_id")
 
-    # Forward placeholders for M2-M5
-    sub.add_parser("mine", help="[M2] Mine behavioral events via Anchor-and-Confirm / Synthesis Loop")
+    # M2: list-catalog
+    sub.add_parser("list-catalog", help="List built-in catalog and saved synthesized behavior specs")
+
+    # M2: mine
+    p_mine = sub.add_parser("mine", help="[M2] Mine behavioral events via Anchor-and-Confirm / Synthesis Loop")
+    p_mine.add_argument("--query", default=None, help="Natural language mining query")
+    p_mine.add_argument("--spec", default=None, help="Run a specific catalog or saved spec_id directly")
+    p_mine.add_argument("--version", default="v1_baseline", help="Trace version subfolder")
+    p_mine.add_argument("--dir", default=None, help="Explicit trace directory path")
+    p_mine.add_argument("--force-synthesize", action="store_true", help="Bypass catalog matcher and force Anchor Synthesis Loop")
+    p_mine.add_argument("--max-rounds", type=int, default=5, help="Max Anchor Synthesis Loop revision rounds")
+    p_mine.add_argument("--min-confirm-rate", type=float, default=0.25, help="Minimum Fast-Model confirmation rate for synthesis acceptance")
+    p_mine.add_argument("--min-confirmed", type=int, default=3, help="Minimum confirmed hits for synthesis acceptance")
+    p_mine.add_argument("--sample-size", type=int, default=12, help="Trial sample size per synthesis round")
+    p_mine.add_argument("--max-confirm", type=int, default=None, help="Cap number of candidate hits sent to Fast Model")
+    p_mine.add_argument("--skip-confirm", action="store_true", help="Run CPU anchor only (0 tokens, skip Fast Model)")
+    p_mine.add_argument("--save-report", default=None, help="Optional JSON path to save full MiningReport")
+
+    # M2: eval-efficiency (Figure 4a)
+    p_eff = sub.add_parser("eval-efficiency", help="[M2] Compare Anchor-and-Confirm vs Keyword+Confirm vs Full LLM Scan (Figure 4a)")
+    p_eff.add_argument("--spec", required=True, help="Catalog or synthesized spec_id to evaluate")
+    p_eff.add_argument("--version", default="v1_baseline", help="Trace version subfolder")
+    p_eff.add_argument("--dir", default=None, help="Explicit trace directory path")
+    p_eff.add_argument("--token-budget", type=int, default=30000, help="Token budget per retrieval strategy")
+    p_eff.add_argument("--save-report", default=None, help="Optional JSON path to save EfficiencyComparisonReport")
+
+    # Forward placeholders for M3-M5
     sub.add_parser("build", help="[M3] Truncate decision points and build versioned benchmarks")
     sub.add_parser("eval", help="[M4] Run continuation evaluation with Judge Panel")
     sub.add_parser("improve", help="[M5] Run targeted optimization and training data export")
@@ -352,8 +630,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_run_agent(args)
     if args.command == "inspect-traces":
         return _cmd_inspect_traces(args)
+    if args.command == "list-catalog":
+        return _cmd_list_catalog(args)
+    if args.command == "mine":
+        return _cmd_mine(args)
+    if args.command == "eval-efficiency":
+        return _cmd_eval_efficiency(args)
     milestone_map = {
-        "mine": "Milestone 2 (M2)",
         "build": "Milestone 3 (M3)",
         "eval": "Milestone 4 (M4)",
         "improve": "Milestone 5 (M5)",

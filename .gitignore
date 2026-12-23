@@ -19,6 +19,7 @@ build/
 # Raw flywheel runtime artifacts (keep directory markers)
 data/traces/*
 !data/traces/.gitkeep
+data/mining_runs/
 data/eval_runs/*
 !data/eval_runs/.gitkeep
 data/training_exports/*

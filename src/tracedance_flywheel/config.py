@@ -108,6 +108,22 @@ class AppConfig(BaseModel):
     def traces_dir(self) -> Path:
         return self.data_dir / "traces"
 
+    @property
+    def specs_dir(self) -> Path:
+        return self.data_dir / "specs"
+
+    @property
+    def benchmarks_dir(self) -> Path:
+        return self.data_dir / "benchmarks"
+
+    @property
+    def eval_runs_dir(self) -> Path:
+        return self.data_dir / "eval_runs"
+
+    @property
+    def training_exports_dir(self) -> Path:
+        return self.data_dir / "training_exports"
+
 
 def find_project_root(start: Optional[Path] = None) -> Path:
     """Walk up from start (or cwd / package location) to locate project root."""

@@ -34,9 +34,10 @@ roles:
     max_tokens: 8192
 
   # M2: Strong Model for catalog matching & Anchor Synthesis Loop
+  # Note: deepseek-reasoner counts reasoning_content + content against max_tokens
   strong_model:
     model: deepseek-reasoner
-    max_tokens: 8192
+    max_tokens: 16384
 
   # M2: Fast Model for high-throughput semantic confirmation
   fast_model:
@@ -47,17 +48,17 @@ roles:
   # M2: Reviewer Model for auditing synthesized Python anchors & rubrics
   reviewer_model:
     model: deepseek-reasoner
-    max_tokens: 4096
+    max_tokens: 8192
 
   # M4: Evaluation Judge Panel (3 independent judges)
   judge_panel:
     - name: judge_reasoner_1
       model: deepseek-reasoner
-      max_tokens: 4096
+      max_tokens: 8192
     - name: judge_chat_1
       model: deepseek-chat
       temperature: 0.0
       max_tokens: 2048
     - name: judge_reasoner_2
       model: deepseek-reasoner
-      max_tokens: 4096
+      max_tokens: 8192
