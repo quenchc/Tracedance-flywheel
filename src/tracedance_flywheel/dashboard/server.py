@@ -30,9 +30,12 @@ from tracedance_flywheel.dashboard.data_loader import (
     ensure_initial_cycle,
     get_benchmark_detail,
     get_benchmark_instance_detail,
+    get_eval_case_detail,
+    get_eval_run_detail,
     get_trace_detail,
     list_trace_versions,
     load_benchmark_artifacts,
+    load_eval_artifacts,
     load_mining_artifacts,
     summarize_trace_corpus,
 )
@@ -45,6 +48,11 @@ from tracedance_flywheel.dashboard.presets import (
     save_agent_profile,
 )
 from tracedance_flywheel.dashboard.telemetry import CycleStore, FlywheelEventBus
+from tracedance_flywheel.evaluation.report import run_full_m4_evaluation
+from tracedance_flywheel.evaluation.runner import (
+    default_comparison_candidates,
+    resolve_candidate_spec,
+)
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
@@ -99,6 +107,19 @@ class BuildBenchmarkJobRequest(BaseModel):
     allow_harness_forced: bool = False
     max_per_session: Optional[int] = Field(default=None, ge=1, le=20)
     max_confirm: Optional[int] = Field(default=16, ge=1, le=100)
+
+
+class EvalJobRequest(BaseModel):
+    benchmark_ids: Optional[list[str]] = None
+    candidates: Optional[list[str]] = None
+    run_id: Optional[str] = None
+    version: str = "v1_baseline"
+    baseline_candidate: Optional[str] = None
+    pass_threshold: float = Field(default=4.0, ge=1.0, le=5.0)
+    concurrency: int = Field(default=4, ge=1, le=8)
+    max_instances_per_benchmark: Optional[int] = Field(default=None, ge=1, le=200)
+    judge_limit: Optional[int] = Field(default=None, ge=1, le=5)
+    record_cycle: bool = True
 
 
 class RecordCycleRequest(BaseModel):
@@ -202,6 +223,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         trace_summary = summarize_trace_corpus(cfg, version=active_version)
         mining = load_mining_artifacts(cfg)
         benchmarks = load_benchmark_artifacts(cfg)
+        evals = load_eval_artifacts(cfg)
         stages = compute_flywheel_stages(
             cfg,
             active_stages=state.active_stages,
@@ -230,6 +252,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "traces": trace_summary,
             "mining": mining,
             "benchmarks": benchmarks,
+            "evals": evals,
             "profiles": profiles,
             "recent_events": recent_events,
             "jobs": list(state.jobs.values())[-20:],
@@ -332,6 +355,34 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         if not html_path.is_file():
             raise HTTPException(status_code=404, detail=f"Review HTML report not found for {benchmark_id}")
         return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+    @app.get("/api/evals")
+    async def api_evals() -> dict[str, Any]:
+        return load_eval_artifacts(cfg)
+
+    @app.get("/api/evals/{run_id}")
+    async def api_eval_detail(run_id: str) -> dict[str, Any]:
+        detail = get_eval_run_detail(cfg, run_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Evaluation run not found: {run_id}")
+        return detail
+
+    @app.get("/api/evals/{run_id}/cases/{instance_id}")
+    async def api_eval_case_detail(run_id: str, instance_id: str) -> dict[str, Any]:
+        detail = get_eval_case_detail(cfg, run_id, instance_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Case {instance_id!r} not found in evaluation run {run_id!r}",
+            )
+        return detail
+
+    @app.get("/api/evals/{run_id}/report", include_in_schema=False)
+    async def api_eval_md_report(run_id: str) -> FileResponse:
+        md_path = cfg.eval_runs_dir / run_id / "report.md"
+        if not md_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Markdown report not found for {run_id}")
+        return FileResponse(md_path, media_type="text/markdown; charset=utf-8")
 
     @app.get("/api/agents")
     async def api_agents() -> dict[str, Any]:
@@ -903,6 +954,149 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
             finally:
                 state.active_stages.discard("m3_build")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/eval")
+    async def api_job_eval(req: EvalJobRequest) -> dict[str, Any]:
+        try:
+            cfg.resolve_api_key(required=True)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        benchmarks = load_benchmark_artifacts(cfg)
+        if benchmarks["benchmarks_count"] == 0:
+            raise HTTPException(status_code=404, detail="No built M3 benchmarks found. Build benchmarks first.")
+
+        try:
+            candidates = (
+                [resolve_candidate_spec(tok, cfg) for tok in req.candidates]
+                if req.candidates
+                else default_comparison_candidates(cfg)
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        judges = list(cfg.roles.judge_panel)
+        if req.judge_limit is not None:
+            judges = judges[: max(1, req.judge_limit)]
+
+        job_id = f"m4_{uuid.uuid4().hex[:8]}"
+        current_cycle = max(1, len(state.cycle_store.list_cycles()))
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m4_eval",
+            "status": "running",
+            "version": req.version,
+            "candidates": [c.candidate_id for c in candidates],
+            "benchmark_ids": req.benchmark_ids,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m4_eval")
+            state.event_bus.emit(
+                stage="m4_eval",
+                event_type="stage_start",
+                cycle_id=current_cycle,
+                version=req.version,
+                message=(
+                    f"Starting M4 continuation & Judge Panel evaluation: "
+                    f"{' vs '.join(c.label for c in candidates)} ({len(judges)} judges)"
+                ),
+                payload={"job_id": job_id, "candidates": [c.candidate_id for c in candidates]},
+            )
+
+            def _on_phase(phase: str, msg: str) -> None:
+                state.event_bus.emit(
+                    stage="m4_eval",
+                    event_type="log",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    message=msg,
+                    payload={"job_id": job_id, "phase": phase},
+                )
+
+            def _on_prog(
+                phase: str,
+                cur: int,
+                tot: int,
+                msg: str,
+                usage: Optional[TokenUsage],
+            ) -> None:
+                state.event_bus.emit(
+                    stage="m4_eval",
+                    event_type="progress",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    current=cur,
+                    total=tot,
+                    usage=usage,
+                    message=f"[{phase}] {msg}",
+                    payload={"job_id": job_id, "phase": phase},
+                )
+
+            try:
+                report, _run_dir = await run_full_m4_evaluation(
+                    cfg,
+                    benchmark_ids=req.benchmark_ids,
+                    candidates=candidates,
+                    judges=judges,
+                    run_id=req.run_id,
+                    pass_threshold=req.pass_threshold,
+                    concurrency=req.concurrency,
+                    max_instances_per_benchmark=req.max_instances_per_benchmark,
+                    on_phase=_on_phase,
+                    on_progress=_on_prog,
+                )
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                job_rec["run_id"] = report.run_id
+
+                if req.record_cycle:
+                    snap = build_cycle_snapshot_from_artifacts(
+                        cfg,
+                        cycle_id=current_cycle,
+                        version=req.version,
+                        run_mode="full",
+                        eval_report=report,
+                        eval_candidate_id=req.baseline_candidate,
+                    )
+                    state.cycle_store.append_cycle(snap, event_bus=state.event_bus)
+
+                state.event_bus.emit(
+                    stage="m4_eval",
+                    event_type="stage_complete",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    usage=report.total_usage,
+                    message=(
+                        f"M4 evaluation `{report.run_id}` complete: "
+                        + ", ".join(
+                            f"{cs.candidate_id}={cs.overall_pass_rate * 100:.1f}%"
+                            for cs in report.candidate_summaries
+                        )
+                    ),
+                    payload={"job_id": job_id, "run_id": report.run_id},
+                )
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m4_eval",
+                    event_type="stage_error",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    message=f"M4 evaluation failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m4_eval")
 
         state.spawn_task(_run())
         return {"job": job_rec}

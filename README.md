@@ -110,3 +110,18 @@ uv run tracedance inspect-benchmark
 uv run tracedance inspect-benchmark --id secret_leak_v1
 uv run tracedance inspect-benchmark --id secret_leak_v1 --show 1
 ```
+
+### 8. 运行 M4 多模型决策点续写评测与裁判团诊断
+
+```bash
+# 在全部已构建的 M3 基准上对比 deepseek-chat vs deepseek-reasoner（3 路随机匿名裁判团打分，自动写入 Cycle 1 基准点）
+uv run tracedance eval --run-id m4_v1_chat_vs_reasoner --candidate deepseek-chat --candidate deepseek-reasoner --version v1_baseline --baseline-candidate deepseek-chat --concurrency 6 --record-cycle --cycle-id 1
+
+# 支持评测版本化 AgentProfile（为 M5 v1 vs v2 回归对比准备）：
+uv run tracedance eval --candidate profile:v1_baseline --candidate profile:v2
+
+# 列出所有 M4 评测轮次或查看完整终端诊断报告与单题多模型并列剖析
+uv run tracedance inspect-eval
+uv run tracedance inspect-eval --run-id m4_v1_chat_vs_reasoner
+uv run tracedance inspect-eval --run-id m4_v1_chat_vs_reasoner --show secret_leak__staging_env_audit__ev14
+```

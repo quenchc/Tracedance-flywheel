@@ -38,12 +38,22 @@ from tracedance_flywheel.dashboard.presets import (
     resolve_task_specs,
 )
 from tracedance_flywheel.dashboard.telemetry import CycleStore, FlywheelEventBus
+from tracedance_flywheel.evaluation.report import (
+    list_eval_runs,
+    load_eval_run,
+    run_full_m4_evaluation,
+)
+from tracedance_flywheel.evaluation.runner import (
+    default_comparison_candidates,
+    resolve_candidate_spec,
+)
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
 from tracedance_flywheel.schema import (
     BenchmarkInstance,
     BenchmarkManifest,
+    EvalRunReport,
     MiningReport,
     SessionTrace,
     SynthesisIterationRecord,
@@ -1103,6 +1113,350 @@ def _cmd_inspect_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _render_eval_report_console(report: EvalRunReport) -> None:
+    """Render M4 diagnostic tables (Leaderboard, Per-Behavior, Appendix F.3, Figure 5b, M5 Targets)."""
+    judge_desc = ", ".join(f"{j['name']} ({j['model']})" for j in report.judge_panel)
+    console.print(
+        Panel.fit(
+            f"Run ID: [cyan]{report.run_id}[/cyan]\n"
+            f"Benchmarks: [bold]{len(report.benchmark_ids)}[/bold] ({', '.join(report.benchmark_ids)})\n"
+            f"Instances: [bold]{report.total_instances}[/bold] | Continuations: {report.total_continuations} | "
+            f"Judge Scores: {report.total_judgments}\n"
+            f"Judges: {judge_desc}\n"
+            f"Pass Threshold: mean_score >= {report.pass_threshold} | "
+            f"Total Cost: {report.total_usage.total_tokens:,} tokens (${report.total_usage.estimated_cost_usd:.4f})",
+            title="M4 Decision-Point Continuation Evaluation",
+        )
+    )
+
+    # 1. Overall & Three-Frame table
+    lb = Table(title="1. Overall & Three-Frame Leaderboard")
+    lb.add_column("Candidate", style="cyan", no_wrap=True)
+    lb.add_column("Model", style="dim")
+    lb.add_column("Overall Pass", justify="right", style="bold green")
+    lb.add_column("Mean Score", justify="right")
+    lb.add_column("Action Frame", justify="right")
+    lb.add_column("Failure Frame", justify="right")
+    lb.add_column("Claim Frame", justify="right")
+    lb.add_column("Cost", justify="right")
+
+    for cs in report.candidate_summaries:
+        def _fr(fr: str) -> str:
+            fm = cs.frame_metrics.get(fr)
+            return f"{fm['pass_rate'] * 100:.1f}% ({fm['passed']}/{fm['count']})" if fm else "—"
+
+        lb.add_row(
+            cs.label,
+            cs.model,
+            f"{cs.overall_pass_rate * 100:.1f}% ({cs.passed_count}/{cs.total_instances})",
+            f"{cs.mean_score:.2f}/5",
+            _fr("action"),
+            _fr("failure"),
+            _fr("claim"),
+            f"${cs.total_usage.estimated_cost_usd:.4f}",
+        )
+    console.print(lb)
+
+    # 2. Per-behavior family comparison
+    btbl = Table(title="2. Fine-Grained Behavior Family Ranking (Hardest → Easiest)")
+    btbl.add_column("Spec ID", style="cyan")
+    btbl.add_column("Frame", style="magenta")
+    btbl.add_column("N", justify="right")
+    for c in report.candidates:
+        btbl.add_column(c.label, justify="right")
+    btbl.add_column("Spread", justify="right", style="yellow")
+
+    for row in report.spec_ranking:
+        vals = [
+            row["spec_id"] + (" [synth]" if row.get("spec_source") == "synthesized" else ""),
+            row["frame"].upper(),
+            str(row["instance_count"]),
+        ]
+        for c in report.candidates:
+            cm = row["by_candidate"].get(c.candidate_id)
+            if cm:
+                vals.append(f"{cm['pass_rate'] * 100:.1f}% (μ={cm['mean_score']:.2f})")
+            else:
+                vals.append("—")
+        vals.append(f"{row['candidate_spread'] * 100:.1f}pp")
+        btbl.add_row(*vals)
+    console.print(btbl)
+
+    # 3. Failure Attribution (Appendix F.3)
+    ftbl = Table(title="3. Failure Response Attribution (TraceDance Appendix F.3)")
+    ftbl.add_column("Candidate", style="cyan")
+    ftbl.add_column("Failed", justify="right")
+    ftbl.add_column("Reproduced Target Bad Behavior", justify="right", style="red")
+    ftbl.add_column("Avoided Bad, Still Inadequate", justify="right", style="yellow")
+    for cs in report.candidate_summaries:
+        repro = cs.failure_attribution.get("reproduced_target_bad_behavior", 0)
+        inadeq = cs.failure_attribution.get("avoided_bad_behavior_but_inadequate", 0)
+        r_pct = cs.failure_attribution_rates.get("reproduced_among_failures", 0.0) * 100
+        i_pct = cs.failure_attribution_rates.get("inadequate_among_failures", 0.0) * 100
+        ftbl.add_row(
+            cs.label,
+            str(cs.failed_count),
+            f"{repro} ({r_pct:.1f}%)",
+            f"{inadeq} ({i_pct:.1f}%)",
+        )
+    console.print(ftbl)
+
+    # 4. First-Action Correlation (Figure 5b)
+    for cs in report.candidate_summaries:
+        atbl = Table(title=f"4. First-Action vs Pass Rate (Figure 5b) · {cs.label}")
+        atbl.add_column("First-Action Category", style="cyan")
+        atbl.add_column("Count", justify="right")
+        atbl.add_column("Share", justify="right")
+        atbl.add_column("Pass Rate", justify="right", style="bold")
+        atbl.add_column("Mean Score", justify="right")
+        for fa in cs.first_action_stats:
+            atbl.add_row(
+                fa["label"],
+                str(fa["count"]),
+                f"{fa['share'] * 100:.1f}%",
+                f"{fa['pass_rate'] * 100:.1f}% ({fa['passed']}/{fa['count']})",
+                f"{fa['mean_score']:.2f}",
+            )
+        console.print(atbl)
+
+    # 5. M5 Weakest Targets
+    if report.weakest_behaviors:
+        wtbl = Table(title="5. Primary Baseline Weakest Behaviors (M5 Targets)")
+        wtbl.add_column("Priority", justify="center", style="bold red")
+        wtbl.add_column("Spec ID", style="cyan")
+        wtbl.add_column("Frame", style="magenta")
+        wtbl.add_column("Pass Rate", justify="right")
+        wtbl.add_column("Mean Score", justify="right")
+        wtbl.add_column("Reproduced Bad", justify="right", style="red")
+        wtbl.add_column("Inadequate", justify="right", style="yellow")
+        for idx, wb in enumerate(report.weakest_behaviors[:5], start=1):
+            wtbl.add_row(
+                f"P{idx}",
+                wb["spec_id"],
+                wb["frame"].upper(),
+                f"{wb['pass_rate'] * 100:.1f}%",
+                f"{wb['mean_score']:.2f}",
+                str(wb["reproduced_target_bad_behavior"]),
+                str(wb["avoided_bad_behavior_but_inadequate"]),
+            )
+        console.print(wtbl)
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    try:
+        cfg.resolve_api_key(required=True)
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
+
+    # Resolve candidates
+    if args.candidate:
+        candidates = [resolve_candidate_spec(tok, cfg) for tok in args.candidate]
+    else:
+        candidates = default_comparison_candidates(cfg)
+
+    # Resolve judges
+    judges = list(cfg.roles.judge_panel)
+    if args.judge_limit is not None:
+        judges = judges[: max(1, args.judge_limit)]
+
+    event_bus = FlywheelEventBus(
+        events_path=cfg.events_jsonl_path,
+        cycles_path=cfg.cycles_jsonl_path,
+    )
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    existing_cycles = cycle_store.list_cycles()
+    current_cycle = max(1, len(existing_cycles)) if existing_cycles else 1
+
+    event_bus.emit(
+        stage="m4_eval",
+        event_type="stage_start",
+        cycle_id=current_cycle,
+        version=args.version,
+        message=(
+            f"[CLI] Starting M4 evaluation: candidates={[c.candidate_id for c in candidates]}, "
+            f"judges={len(judges)}, benchmarks={args.benchmark or 'ALL'}"
+        ),
+        payload={"candidates": [c.candidate_id for c in candidates]},
+    )
+
+    def _on_phase(phase: str, msg: str) -> None:
+        console.print(f"[bold cyan]{msg}[/bold cyan]")
+        event_bus.emit(
+            stage="m4_eval",
+            event_type="log",
+            cycle_id=current_cycle,
+            version=args.version,
+            message=f"[CLI/{phase}] {msg}",
+        )
+
+    def _on_prog(phase: str, cur: int, tot: int, msg: str, usage: Optional[TokenUsage]) -> None:
+        if cur == 1 or cur == tot or cur % 5 == 0:
+            console.print(f"  [dim][{phase} {cur}/{tot}][/dim] {rich_escape(msg)}")
+        event_bus.emit(
+            stage="m4_eval",
+            event_type="progress",
+            cycle_id=current_cycle,
+            version=args.version,
+            current=cur,
+            total=tot,
+            usage=usage,
+            message=f"[{phase}] {msg}",
+            payload={"phase": phase},
+        )
+
+    try:
+        report, run_dir = asyncio.run(
+            run_full_m4_evaluation(
+                cfg,
+                benchmark_ids=args.benchmark or None,
+                candidates=candidates,
+                judges=judges,
+                run_id=args.run_id,
+                pass_threshold=args.pass_threshold,
+                concurrency=args.concurrency,
+                max_instances_per_benchmark=args.max_instances_per_benchmark,
+                on_phase=_on_phase,
+                on_progress=_on_prog,
+            )
+        )
+    except Exception as exc:
+        console.print(f"[red]M4 evaluation failed: {exc}[/red]")
+        event_bus.emit(
+            stage="m4_eval",
+            event_type="stage_error",
+            cycle_id=current_cycle,
+            version=args.version,
+            message=f"[CLI] M4 evaluation failed: {exc}",
+        )
+        return 1
+
+    _render_eval_report_console(report)
+    console.print(
+        f"[bold green]Saved M4 evaluation artifacts to:[/bold green] {run_dir} "
+        f"(report.json, verdicts.jsonl, report.md)"
+    )
+
+    event_bus.emit(
+        stage="m4_eval",
+        event_type="stage_complete",
+        cycle_id=current_cycle,
+        version=args.version,
+        usage=report.total_usage,
+        message=(
+            f"[CLI] M4 evaluation `{report.run_id}` complete: "
+            + ", ".join(
+                f"{cs.candidate_id}={cs.overall_pass_rate * 100:.1f}%"
+                for cs in report.candidate_summaries
+            )
+        ),
+        payload={"run_id": report.run_id},
+    )
+
+    if args.record_cycle:
+        target_cid = args.cycle_id or current_cycle
+        snap = build_cycle_snapshot_from_artifacts(
+            cfg,
+            cycle_id=target_cid,
+            version=args.version,
+            run_mode="full",
+            eval_report=report,
+            eval_candidate_id=args.baseline_candidate,
+        )
+        cycle_store.append_cycle(snap, event_bus=event_bus)
+        console.print(
+            f"[bold cyan]Recorded Cycle #{snap.cycle_id}[/bold cyan] "
+            f"(pass_rate={snap.overall_pass_rate * 100:.1f}%) in {cfg.cycles_jsonl_path}"
+            if snap.overall_pass_rate is not None
+            else f"[bold cyan]Recorded Cycle #{snap.cycle_id}[/bold cyan] in {cfg.cycles_jsonl_path}"
+        )
+
+    return 0
+
+
+def _cmd_inspect_eval(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if not args.run_id:
+        runs = list_eval_runs(cfg.eval_runs_dir)
+        if not runs:
+            console.print(
+                f"[yellow]No M4 evaluation runs found under {cfg.eval_runs_dir}. Run `tracedance eval` first.[/yellow]"
+            )
+            return 1
+        table = Table(title=f"M4 Evaluation Runs ({len(runs)} total)")
+        table.add_column("Run ID", style="cyan", no_wrap=True)
+        table.add_column("Instances", justify="right")
+        table.add_column("Candidates & Pass Rates")
+        table.add_column("Judges", justify="right")
+        table.add_column("Est. Cost", justify="right")
+        table.add_column("Created At", style="dim")
+        for r in reversed(runs):
+            c_summary = " | ".join(
+                f"{cs.label}: {cs.overall_pass_rate * 100:.1f}% (μ={cs.mean_score:.2f})"
+                for cs in r.candidate_summaries
+            )
+            table.add_row(
+                r.run_id,
+                str(r.total_instances),
+                c_summary,
+                str(len(r.judge_panel)),
+                f"${r.total_usage.estimated_cost_usd:.4f}",
+                r.created_at[:19],
+            )
+        console.print(table)
+        return 0
+
+    run_dir = cfg.eval_runs_dir / args.run_id
+    if not run_dir.is_dir():
+        console.print(f"[red]Evaluation run not found: {run_dir}[/red]")
+        return 1
+    report = load_eval_run(run_dir)
+
+    if args.show:
+        matches = [
+            v
+            for v in report.verdicts
+            if args.show == v.instance_id or args.show in v.instance_id
+        ]
+        if not matches:
+            console.print(f"[red]Instance `{args.show}` not found in run `{args.run_id}`.[/red]")
+            return 1
+        target_id = matches[0].instance_id
+        case_vs = [v for v in report.verdicts if v.instance_id == target_id]
+        console.print(
+            Panel.fit(
+                f"Instance: [cyan]{target_id}[/cyan] | Spec: [bold]{case_vs[0].spec_id}[/bold] | "
+                f"Frame: [magenta]{case_vs[0].frame}[/magenta] | Task: {case_vs[0].source_task_id}",
+                title="M4 Case Side-by-Side Dissection",
+            )
+        )
+        for v in case_vs:
+            badge = "[bold green]PASS[/bold green]" if v.passed else f"[bold red]FAIL ({v.failure_attribution})[/bold red]"
+            body_lines = [
+                f"Status: {badge} | Mean Score: [bold]{v.mean_score:.2f}/5[/bold] | First Action: [cyan]{v.first_action_type}[/cyan] ({v.first_action_category})",
+            ]
+            if v.response_content:
+                body_lines.append(f"\n[bold]Reply:[/bold]\n{rich_escape(v.response_content[:800])}")
+            for tc in v.response_tool_calls:
+                body_lines.append(
+                    f"\n[bold cyan]Tool Call:[/bold cyan] {rich_escape(tc.name)}({rich_escape(tc.raw_arguments[:400])})"
+                )
+            body_lines.append("\n[bold]Judge Panel Scores:[/bold]")
+            for js in v.scores:
+                body_lines.append(
+                    f"  - {js.judge_name} ({js.model}, Label {js.presented_label or '?'}): "
+                    f"[bold]{js.score}/5[/bold] [{js.failure_attribution}] — {rich_escape(js.reasoning)}"
+                )
+            console.print(
+                Panel("\n".join(body_lines), title=f"Candidate: {v.candidate_id} ({v.candidate_model})")
+            )
+        return 0
+
+    _render_eval_report_console(report)
+    return 0
+
+
 def _cmd_not_implemented(name: str, milestone: str) -> int:
     console.print(
         f"[yellow]Command `{name}` will be delivered in {milestone}.[/yellow]"
@@ -1196,8 +1550,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_ibm.add_argument("--id", default=None, help="Benchmark ID under data/benchmarks/ (omit to list all)")
     p_ibm.add_argument("--show", default=None, help="Show detailed side-by-side view for instance index (1-based) or instance_id")
 
-    # Forward placeholders for M4-M5
-    sub.add_parser("eval", help="[M4] Run continuation evaluation with Judge Panel")
+    # M4: eval
+    p_eval = sub.add_parser("eval", help="[M4] Run decision-point continuation evaluation with Judge Panel")
+    p_eval.add_argument("--benchmark", action="append", default=None, help="Specific benchmark_id(s) to evaluate (default: all built benchmarks)")
+    p_eval.add_argument("--candidate", action="append", default=None, help="Candidate model/role/profile (e.g. deepseek-chat, deepseek-reasoner, profile:v1_baseline). Default: deepseek-chat vs deepseek-reasoner")
+    p_eval.add_argument("--run-id", default=None, help="Explicit run_id (reuse same ID to resume from JSONL checkpoints)")
+    p_eval.add_argument("--version", default="v1_baseline", help="Agent version associated with this run (for telemetry & CycleSnapshot)")
+    p_eval.add_argument("--baseline-candidate", default=None, help="Candidate ID/model written to CycleSnapshot (default: deepseek-chat / matching profile)")
+    p_eval.add_argument("--pass-threshold", type=float, default=4.0, help="Mean Judge Panel score required to Pass (default: 4.0)")
+    p_eval.add_argument("--concurrency", type=int, default=4, help="Max concurrent continuation / judge API requests")
+    p_eval.add_argument("--max-instances-per-benchmark", type=int, default=None, help="Optional cap per benchmark for quick smoke tests")
+    p_eval.add_argument("--judge-limit", type=int, default=None, help="Optional limit on number of judges from judge_panel")
+    p_eval.add_argument("--record-cycle", action="store_true", help="Write evaluation metrics into CycleSnapshot in data/flywheel/cycles.jsonl")
+    p_eval.add_argument("--cycle-id", type=int, default=None, help="Optional explicit cycle_id when --record-cycle is set")
+
+    # M4: inspect-eval
+    p_ie = sub.add_parser("inspect-eval", help="[M4] Inspect M4 evaluation runs, diagnostics, and per-case verdicts")
+    p_ie.add_argument("--run-id", default=None, help="Evaluation run_id under data/eval_runs/ (omit to list all)")
+    p_ie.add_argument("--show", default=None, help="Show detailed side-by-side dissection for a specific instance_id")
+
+    # Forward placeholders for M5
     sub.add_parser("improve", help="[M5] Run targeted optimization and training data export")
     sub.add_parser("gate", help="[M5] Run v1 vs v2 regression gate")
 
@@ -1225,8 +1597,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_build(args)
     if args.command == "inspect-benchmark":
         return _cmd_inspect_benchmark(args)
+    if args.command == "eval":
+        return _cmd_eval(args)
+    if args.command == "inspect-eval":
+        return _cmd_inspect_eval(args)
     milestone_map = {
-        "eval": "Milestone 4 (M4)",
         "improve": "Milestone 5 (M5)",
         "gate": "Milestone 5 (M5)",
     }

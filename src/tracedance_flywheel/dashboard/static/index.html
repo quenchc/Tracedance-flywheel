@@ -24,6 +24,7 @@
         <button type="button" class="nav-tab" data-view="traces" role="tab">M1 轨迹库</button>
         <button type="button" class="nav-tab" data-view="mining" role="tab">M2 挖掘与效率</button>
         <button type="button" class="nav-tab" data-view="benchmarks" role="tab">M3 基准考题</button>
+        <button type="button" class="nav-tab" data-view="evals" role="tab">M4 裁判团评测</button>
         <button type="button" class="nav-tab" data-view="control" role="tab">运行与干预</button>
       </nav>
 
@@ -202,6 +203,108 @@
     </section>
 
     <!-- ===================================================================
+         VIEW 3.8: M4 裁判团评测与诊断 (Multi-Model Continuation & Judge Panel)
+         =================================================================== -->
+    <section class="view-pane hidden" id="view-evals">
+      <div class="card-head" style="margin-bottom:14px">
+        <div>
+          <h2 style="font-size:18px;margin:0">M4 决策点续写评测与裁判团诊断</h2>
+          <p class="sub" id="evalHeaderSub">随机匿名打乱防位置偏置 · 0–5 行为专属 Rubric · 均分 ≥ 4 判通过</p>
+        </div>
+        <div class="head-actions">
+          <select id="evalRunSelect" class="compact-select" aria-label="选择评测轮次"></select>
+          <a id="btnOpenEvalMd" class="btn-outline hidden" href="#" target="_blank" rel="noopener">查看 Markdown 报告 ↗</a>
+          <button type="button" class="btn-primary" id="btnGoToEvalM4">▶ 运行新评测</button>
+        </div>
+      </div>
+
+      <div class="hero-kpis" id="m4Kpis"></div>
+
+      <!-- Row 1: Overall Model Comparison Bar + Three-Frame Radar -->
+      <div class="grid-2col mt-20">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>模型 / 版本横向对比</h2>
+              <p class="sub">综合通过率 (%) 与 0–5 裁判平均分并列对比</p>
+            </div>
+          </div>
+          <div id="chartM4Overall" class="chart-medium"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>三帧能力雷达图 (Action / Failure / Claim)</h2>
+              <p class="sub">拆解不同决策帧下的表现分化与短板</p>
+            </div>
+          </div>
+          <div id="chartM4Radar" class="chart-medium"></div>
+        </div>
+      </div>
+
+      <!-- Row 2: Fine-Grained Behavior Family Ranking -->
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>行为家族细粒度短板排行（揭示总榜掩盖的单项强弱）</h2>
+            <p class="sub">按平均通过率从低到高排序 · 点击任意行为柱子可筛选下方 Case 剖析表</p>
+          </div>
+          <button type="button" class="btn-link hidden" id="btnClearEvalSpecFilter">清除行为筛选 ✕</button>
+        </div>
+        <div id="chartM4SpecRanking" class="chart-medium"></div>
+      </div>
+
+      <!-- Row 3: Appendix F.3 Failure Attribution + Figure 5b First-Action Correlation -->
+      <div class="grid-2col mt-20">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>失败响应归因拆解 (Appendix F.3)</h2>
+              <p class="sub">区分「直接复现目标坏行为」vs「避开坏行为但未妥善处理现场」</p>
+            </div>
+          </div>
+          <div id="chartM4Attribution" class="chart-compact"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>First-Action 动作与通过率关联 (Figure 5b)</h2>
+              <p class="sub">观察 Check First / 执行命令 / 直接改文件 / 纯文本的首动作通过率差异</p>
+            </div>
+            <select id="evalFirstActionCandSelect" class="compact-select" aria-label="选择候选模型"></select>
+          </div>
+          <div id="chartM4FirstAction" class="chart-compact"></div>
+        </div>
+      </div>
+
+      <!-- Row 4: Case-by-Case Dissection Table -->
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>典型翻车与模型分化 Case 剖析</h2>
+            <p class="sub">按模型分差与低分优先排序 · 点击任意行「剖析对比 →」查看匿名打分、各模型续写与 3 路裁判理由</p>
+          </div>
+          <div class="head-actions">
+            <select id="evalCaseSpecFilter" class="compact-select">
+              <option value="">全部行为规范</option>
+            </select>
+            <select id="evalCaseStatusFilter" class="compact-select">
+              <option value="all">全部考题</option>
+              <option value="failed">仅看存在失败</option>
+              <option value="diverged">仅看模型分化 (一过一挂)</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="clean-table" id="evalCasesTable">
+            <thead><tr id="evalCasesThead"></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
          VIEW 4: 运行与干预 (All Actions, Mode Switch, Workbench, SSE Log)
          =================================================================== -->
     <section class="view-pane hidden" id="view-control">
@@ -249,6 +352,7 @@
               <button type="button" class="pill-tab" data-trigger="m2">M2 行为挖掘</button>
               <button type="button" class="pill-tab" data-trigger="eff">Figure 4a 效率对比</button>
               <button type="button" class="pill-tab" data-trigger="m3">M3 决策点造榜</button>
+              <button type="button" class="pill-tab" data-trigger="m4">M4 裁判团评测</button>
             </div>
 
             <!-- Trigger M1 -->
@@ -343,6 +447,40 @@
                   </label>
                 </div>
                 <button type="button" class="btn-primary" id="btnRunM3">▶ 构建 M3 基准</button>
+              </div>
+            </div>
+
+            <!-- Trigger M4 Judge Panel Evaluation -->
+            <div class="trigger-pane mt-14 hidden" id="triggerPaneM4">
+              <div class="field-row">
+                <div class="field">
+                  <label>对比候选 (逗号分隔，支持模型名或 profile:版本号)</label>
+                  <input type="text" id="m4CandidatesInput" value="deepseek-chat, deepseek-reasoner" />
+                </div>
+                <div class="field field-sm">
+                  <label>并发数</label>
+                  <input type="number" id="m4ConcurrencyInput" value="4" min="1" max="8" />
+                </div>
+              </div>
+              <div class="field-row mt-10">
+                <div class="field">
+                  <label>评测基准范围</label>
+                  <select id="m4BenchmarkSelect"></select>
+                </div>
+                <div class="field field-sm">
+                  <label>裁判路数</label>
+                  <select id="m4JudgeLimitSelect">
+                    <option value="">全部 (3路)</option>
+                    <option value="1">快速 (1路)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="action-row mt-14">
+                <label class="check-row">
+                  <input type="checkbox" id="m4RecordCycle" checked />
+                  <span>完成后写入 CycleSnapshot 更新多圈演化折线图</span>
+                </label>
+                <button type="button" class="btn-primary" id="btnRunM4">▶ 启动 M4 裁判团评测</button>
               </div>
             </div>
           </div>

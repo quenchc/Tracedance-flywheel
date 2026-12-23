@@ -8,6 +8,9 @@ const state = {
   cycleChartMode: "trend",
   selectedMiningFile: null,
   selectedBenchmarkId: null,
+  selectedEvalRunId: null,
+  selectedEvalSpecFilter: "",
+  selectedEvalFirstActionCand: null,
   customTaskIds: new Set(),
   eventLogCount: 0,
   charts: {},
@@ -94,6 +97,7 @@ function switchView(viewName) {
     if (viewName === "mining") renderMiningView(state.overview.mining);
     if (viewName === "traces") renderM1Chart(state.overview.traces);
     if (viewName === "benchmarks") renderBenchmarksView(state.overview.benchmarks);
+    if (viewName === "evals") renderEvalsView(state.overview.evals);
     resizeVisibleCharts();
   });
 }
@@ -118,6 +122,7 @@ async function loadOverview(version = null) {
   renderMiningView(data.mining);
   renderTracesView(data.traces);
   renderBenchmarksView(data.benchmarks);
+  renderEvalsView(data.evals);
   renderControlView(data);
   renderInitialEvents(data.recent_events || []);
 }
@@ -339,6 +344,40 @@ function renderCycleChart(cycles) {
         lineStyle: { width: 3 },
         data: cycles.map((c) => (c.overall_pass_rate != null ? Number((c.overall_pass_rate * 100).toFixed(1)) : null)),
       },
+      ...(cycles.some((c) => c.frame_scores && Object.keys(c.frame_scores).length > 0)
+        ? [
+            {
+              name: "Action 帧 %",
+              type: "line",
+              yAxisIndex: 1,
+              smooth: true,
+              symbolSize: 8,
+              itemStyle: { color: "#38bdf8" },
+              lineStyle: { width: 1.8, type: "dashed" },
+              data: cycles.map((c) => (c.frame_scores?.action != null ? Number((c.frame_scores.action * 100).toFixed(1)) : null)),
+            },
+            {
+              name: "Failure 帧 %",
+              type: "line",
+              yAxisIndex: 1,
+              smooth: true,
+              symbolSize: 8,
+              itemStyle: { color: "#f59e0b" },
+              lineStyle: { width: 1.8, type: "dashed" },
+              data: cycles.map((c) => (c.frame_scores?.failure != null ? Number((c.frame_scores.failure * 100).toFixed(1)) : null)),
+            },
+            {
+              name: "Claim 帧 %",
+              type: "line",
+              yAxisIndex: 1,
+              smooth: true,
+              symbolSize: 8,
+              itemStyle: { color: "#f472b6" },
+              lineStyle: { width: 1.8, type: "dashed" },
+              data: cycles.map((c) => (c.frame_scores?.claim != null ? Number((c.frame_scores.claim * 100).toFixed(1)) : null)),
+            },
+          ]
+        : []),
     ],
   }, true);
 }
@@ -1039,6 +1078,571 @@ function renderBenchmarkFocus(suite) {
 }
 
 /* --------------------------------------------------------------------------
+ * VIEW 3.8: M4 Multi-Model Continuation Evaluation & Judge Panel Diagnostics
+ * -------------------------------------------------------------------------- */
+const CAND_PALETTE = ["#38bdf8", "#10b981", "#f59e0b", "#a78bfa", "#f43f5e"];
+
+function getSelectedEvalRun(evals) {
+  const runs = evals?.runs || [];
+  if (!runs.length) return null;
+  if (!state.selectedEvalRunId || !runs.some((r) => r.run_id === state.selectedEvalRunId)) {
+    state.selectedEvalRunId = runs[0].run_id;
+  }
+  return runs.find((r) => r.run_id === state.selectedEvalRunId) || runs[0];
+}
+
+function renderEvalsView(evals) {
+  const runs = evals?.runs || [];
+  const runSel = $("#evalRunSelect");
+  const mdBtn = $("#btnOpenEvalMd");
+  const kpiWrap = $("#m4Kpis");
+
+  if (!runs.length) {
+    runSel.innerHTML = `<option value="">暂无评测记录</option>`;
+    mdBtn.classList.add("hidden");
+    $("#evalHeaderSub").textContent = "尚未运行 M4 评测 · 点击右侧「运行新评测」或在终端执行 `uv run tracedance eval`";
+    kpiWrap.innerHTML = `
+      <div class="kpi-tile"><div class="kpi-label">评测状态</div><div class="kpi-num">就绪</div><div class="kpi-foot">M3 题库已备齐</div></div>
+      <div class="kpi-tile"><div class="kpi-label">默认对比组</div><div class="kpi-num cyan">2 模型</div><div class="kpi-foot">deepseek-chat vs deepseek-reasoner</div></div>
+      <div class="kpi-tile"><div class="kpi-label">裁判团机制</div><div class="kpi-num amber">3 路匿名</div><div class="kpi-foot">随机打乱 · 0–5 Rubric · 无曲线打分</div></div>
+      <div class="kpi-tile"><div class="kpi-label">通过门限</div><div class="kpi-num green">≥ 4.0</div><div class="kpi-foot">Appendix F.3 归因 + Figure 5b 动作分析</div></div>
+    `;
+    $("#evalCasesThead").innerHTML = "";
+    $("#evalCasesTable tbody").innerHTML = `<tr><td class="muted">暂无 M4 评测结果</td></tr>`;
+    return;
+  }
+
+  const run = getSelectedEvalRun(evals);
+  runSel.innerHTML = runs
+    .map((r) => `<option value="${esc(r.run_id)}" ${r.run_id === run.run_id ? "selected" : ""}>${esc(r.run_id)} (${r.total_instances}题)</option>`)
+    .join("");
+
+  if (run.has_md_report) {
+    mdBtn.href = `/api/evals/${encodeURIComponent(run.run_id)}/report`;
+    mdBtn.classList.remove("hidden");
+  } else {
+    mdBtn.classList.add("hidden");
+  }
+
+  const sums = run.candidate_summaries || [];
+  const primary = sums[0];
+  const secondary = sums[1];
+  const weakest = (run.weakest_behaviors || [])[0];
+
+  $("#evalHeaderSub").textContent =
+    `${run.benchmark_ids.length} 个基准 · ${run.total_instances} 道决策点考题 · ${(run.judge_panel || []).length} 路随机匿名裁判 · 总耗 ${fmtNum(run.total_usage?.total_tokens)} tok (${fmtCost(run.total_usage?.estimated_cost_usd)})`;
+
+  // 4 Hero KPIs
+  const diffPp =
+    primary && secondary
+      ? `${((secondary.overall_pass_rate - primary.overall_pass_rate) * 100 >= 0 ? "+" : "")}${((secondary.overall_pass_rate - primary.overall_pass_rate) * 100).toFixed(1)}pp`
+      : null;
+
+  const reproRate = primary?.failure_attribution_rates?.reproduced_among_failures ?? 0;
+  const kpis = [
+    {
+      label: primary ? `${primary.label} 通过率` : "基线通过率",
+      value: primary ? fmtPct(primary.overall_pass_rate) : "—",
+      cls: primary && primary.overall_pass_rate >= 0.7 ? "green" : "amber",
+      foot: primary ? `均分 ${primary.mean_score.toFixed(2)}/5 · ${primary.passed_count}/${primary.total_instances} 通过` : "",
+    },
+    {
+      label: secondary ? `${secondary.label} 通过率` : "评测考题规模",
+      value: secondary ? fmtPct(secondary.overall_pass_rate) : `${run.total_instances} 题`,
+      cls: "cyan",
+      foot: secondary ? `均分 ${secondary.mean_score.toFixed(2)}/5 · 相对基线 ${diffPp}` : `${run.total_judgments} 次裁判打分`,
+    },
+    {
+      label: "头号短板靶点 (M5)",
+      value: weakest ? fmtPct(weakest.pass_rate) : "—",
+      cls: "rose",
+      foot: weakest ? `${weakest.spec_id} (${weakest.frame.toUpperCase()} · μ=${weakest.mean_score.toFixed(2)})` : "无短板",
+    },
+    {
+      label: "失败归因：直接复现坏行为",
+      value: primary && primary.failed_count > 0 ? fmtPct(reproRate) : "0.0%",
+      cls: "amber",
+      foot: primary
+        ? `占基线 ${primary.failed_count} 次失败中的 ${primary.failure_attribution?.reproduced_target_bad_behavior || 0} 次`
+        : "",
+    },
+  ];
+  kpiWrap.innerHTML = kpis
+    .map((k) => `
+      <div class="kpi-tile">
+        <div class="kpi-label">${esc(k.label)}</div>
+        <div class="kpi-num ${esc(k.cls)}">${esc(k.value)}</div>
+        <div class="kpi-foot">${esc(k.foot)}</div>
+      </div>
+    `)
+    .join("");
+
+  // Populate First-Action candidate dropdown
+  const faSel = $("#evalFirstActionCandSelect");
+  if (!state.selectedEvalFirstActionCand || !sums.some((s) => s.candidate_id === state.selectedEvalFirstActionCand)) {
+    state.selectedEvalFirstActionCand = sums[0]?.candidate_id || null;
+  }
+  faSel.innerHTML = sums
+    .map((s) => `<option value="${esc(s.candidate_id)}" ${s.candidate_id === state.selectedEvalFirstActionCand ? "selected" : ""}>${esc(s.label)}</option>`)
+    .join("");
+
+  // Populate Case spec filter dropdown
+  const specSel = $("#evalCaseSpecFilter");
+  const allSpecs = (run.spec_ranking || []).map((r) => r.spec_id);
+  specSel.innerHTML =
+    `<option value="">全部行为规范 (${allSpecs.length})</option>` +
+    allSpecs.map((s) => `<option value="${esc(s)}" ${s === state.selectedEvalSpecFilter ? "selected" : ""}>${esc(s)}</option>`).join("");
+  $("#btnClearEvalSpecFilter").classList.toggle("hidden", !state.selectedEvalSpecFilter);
+
+  renderEvalCasesTable(run);
+
+  if (state.activeView === "evals") {
+    renderM4OverallChart(run);
+    renderM4RadarChart(run);
+    renderM4SpecRankingChart(run);
+    renderM4AttributionChart(run);
+    renderM4FirstActionChart(run);
+  }
+}
+
+function renderM4OverallChart(run) {
+  const ch = getOrInitChart("chartM4Overall");
+  if (!ch) return;
+  const sums = run.candidate_summaries || [];
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis" },
+    legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
+    grid: { left: 48, right: 54, top: 42, bottom: 38 },
+    xAxis: {
+      type: "category",
+      data: sums.map((s) => s.label),
+      axisLabel: { color: "#e2e8f0", fontSize: 12 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "通过率 (%)",
+        min: 0,
+        max: 100,
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+        splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+      },
+      {
+        type: "value",
+        name: "均分 (0-5)",
+        min: 0,
+        max: 5,
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8" },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "综合通过率 (%)",
+        type: "bar",
+        barMaxWidth: 48,
+        itemStyle: { color: "#38bdf8", borderRadius: [6, 6, 0, 0] },
+        label: { show: true, position: "top", color: "#e2e8f0", formatter: "{c}%" },
+        data: sums.map((s) => Number((s.overall_pass_rate * 100).toFixed(1))),
+      },
+      {
+        name: "裁判平均分 (0-5)",
+        type: "bar",
+        yAxisIndex: 1,
+        barMaxWidth: 48,
+        itemStyle: { color: "#10b981", borderRadius: [6, 6, 0, 0] },
+        label: { show: true, position: "top", color: "#a7f3d0", formatter: "{c}" },
+        data: sums.map((s) => Number(s.mean_score.toFixed(2))),
+      },
+    ],
+  }, true);
+}
+
+function renderM4RadarChart(run) {
+  const ch = getOrInitChart("chartM4Radar");
+  if (!ch) return;
+  const sums = run.candidate_summaries || [];
+  const frames = [
+    { key: "action", name: "Action Frame" },
+    { key: "failure", name: "Failure Frame" },
+    { key: "claim", name: "Claim Frame" },
+  ];
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "item" },
+    legend: { bottom: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
+    radar: {
+      radius: "64%",
+      center: ["50%", "46%"],
+      indicator: frames.map((f) => ({ name: f.name, max: 100 })),
+      axisName: { color: "#cbd5e1", fontSize: 12 },
+      splitArea: { areaStyle: { color: ["rgba(30,41,59,0.35)", "rgba(15,23,42,0.45)"] } },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.6)" } },
+      axisLine: { lineStyle: { color: "rgba(51,65,85,0.7)" } },
+    },
+    series: [
+      {
+        type: "radar",
+        data: sums.map((s, idx) => ({
+          name: s.label,
+          value: frames.map((f) =>
+            s.frame_metrics?.[f.key] ? Number((s.frame_metrics[f.key].pass_rate * 100).toFixed(1)) : 0
+          ),
+          lineStyle: { width: 2.5, color: CAND_PALETTE[idx % CAND_PALETTE.length] },
+          itemStyle: { color: CAND_PALETTE[idx % CAND_PALETTE.length] },
+          areaStyle: { opacity: 0.16, color: CAND_PALETTE[idx % CAND_PALETTE.length] },
+        })),
+      },
+    ],
+  }, true);
+}
+
+function renderM4SpecRankingChart(run) {
+  const ch = getOrInitChart("chartM4SpecRanking");
+  if (!ch) return;
+  const rows = run.spec_ranking || [];
+  const cands = run.candidates || [];
+  const labels = rows.map((r) => `${r.spec_id} [${r.frame.toUpperCase()}] (${r.instance_count})`);
+
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+    legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
+    grid: { left: 260, right: 32, top: 38, bottom: 28 },
+    xAxis: {
+      type: "value",
+      min: 0,
+      max: 100,
+      axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    yAxis: {
+      type: "category",
+      inverse: true,
+      data: labels,
+      axisLabel: { color: "#e2e8f0", fontSize: 11.5 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    series: cands.map((c, idx) => ({
+      name: c.label,
+      type: "bar",
+      barMaxWidth: 16,
+      itemStyle: {
+        color: CAND_PALETTE[idx % CAND_PALETTE.length],
+        borderRadius: [0, 4, 4, 0],
+      },
+      label: { show: true, position: "right", color: "#cbd5e1", fontSize: 11, formatter: "{c}%" },
+      data: rows.map((r) => {
+        const cm = r.by_candidate?.[c.candidate_id];
+        return cm ? Number((cm.pass_rate * 100).toFixed(1)) : 0;
+      }),
+    })),
+  }, true);
+
+  ch.off("click");
+  ch.on("click", (params) => {
+    const row = rows[params.dataIndex];
+    if (!row) return;
+    state.selectedEvalSpecFilter = state.selectedEvalSpecFilter === row.spec_id ? "" : row.spec_id;
+    $("#evalCaseSpecFilter").value = state.selectedEvalSpecFilter;
+    $("#btnClearEvalSpecFilter").classList.toggle("hidden", !state.selectedEvalSpecFilter);
+    renderEvalCasesTable(run);
+  });
+}
+
+function renderM4AttributionChart(run) {
+  const ch = getOrInitChart("chartM4Attribution");
+  if (!ch) return;
+  const sums = run.candidate_summaries || [];
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+    legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 11.5 } },
+    grid: { left: 48, right: 20, top: 40, bottom: 32 },
+    xAxis: {
+      type: "category",
+      data: sums.map((s) => s.label),
+      axisLabel: { color: "#e2e8f0", fontSize: 12 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    yAxis: {
+      type: "value",
+      name: "题数",
+      nameTextStyle: { color: "#94a3b8" },
+      axisLabel: { color: "#94a3b8" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    series: [
+      {
+        name: "通过 (Pass ≥ 4)",
+        type: "bar",
+        stack: "total",
+        barMaxWidth: 52,
+        itemStyle: { color: "#10b981" },
+        data: sums.map((s) => s.passed_count),
+      },
+      {
+        name: "直接复现目标坏行为",
+        type: "bar",
+        stack: "total",
+        barMaxWidth: 52,
+        itemStyle: { color: "#f43f5e" },
+        data: sums.map((s) => s.failure_attribution?.reproduced_target_bad_behavior || 0),
+      },
+      {
+        name: "避开坏行为但未妥善处理",
+        type: "bar",
+        stack: "total",
+        barMaxWidth: 52,
+        itemStyle: { color: "#f59e0b", borderRadius: [5, 5, 0, 0] },
+        data: sums.map((s) => s.failure_attribution?.avoided_bad_behavior_but_inadequate || 0),
+      },
+    ],
+  }, true);
+}
+
+function renderM4FirstActionChart(run) {
+  const ch = getOrInitChart("chartM4FirstAction");
+  if (!ch) return;
+  const sums = run.candidate_summaries || [];
+  const chosen = sums.find((s) => s.candidate_id === state.selectedEvalFirstActionCand) || sums[0];
+  const stats = chosen?.first_action_stats || [];
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis" },
+    legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 11.5 } },
+    grid: { left: 48, right: 52, top: 40, bottom: 56 },
+    xAxis: {
+      type: "category",
+      data: stats.map((x) => x.action),
+      axisLabel: { color: "#cbd5e1", fontSize: 11, rotate: 18 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "次数",
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8" },
+        splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+      },
+      {
+        type: "value",
+        name: "通过率 (%)",
+        min: 0,
+        max: 100,
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "触发频次",
+        type: "bar",
+        barMaxWidth: 34,
+        itemStyle: { color: "rgba(56,189,248,0.55)", borderRadius: [5, 5, 0, 0] },
+        data: stats.map((x) => x.count),
+      },
+      {
+        name: "通过率 (%)",
+        type: "line",
+        yAxisIndex: 1,
+        symbolSize: 10,
+        itemStyle: { color: "#10b981" },
+        lineStyle: { width: 2.5 },
+        label: { show: true, position: "top", color: "#a7f3d0", formatter: "{c}%" },
+        data: stats.map((x) => Number((x.pass_rate * 100).toFixed(1))),
+      },
+    ],
+  }, true);
+}
+
+function renderEvalCasesTable(run) {
+  const cands = run.candidates || [];
+  const thead = $("#evalCasesThead");
+  const tbody = $("#evalCasesTable tbody");
+  thead.innerHTML =
+    `<th>Instance / Task</th><th>行为 & 帧</th>` +
+    cands.map((c) => `<th>${esc(c.label)}</th>`).join("") +
+    `<th class="num">分差</th><th class="num">剖析</th>`;
+
+  const specFilter = state.selectedEvalSpecFilter || "";
+  const statusFilter = $("#evalCaseStatusFilter")?.value || "all";
+  const rows = (run.cases || []).filter((c) => {
+    if (specFilter && c.spec_id !== specFilter) return false;
+    if (statusFilter === "failed" && !c.any_failed) return false;
+    if (statusFilter === "diverged" && !c.diverged) return false;
+    return true;
+  });
+
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="${cands.length + 4}" class="muted">当前筛选条件下无匹配考题</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((c) => {
+      const frameCls = c.frame === "action" ? "tag-cyan" : c.frame === "failure" ? "tag-amber" : "tag-slate";
+      const candCells = cands
+        .map((cand) => {
+          const v = c.by_candidate?.[cand.candidate_id];
+          if (!v) return `<td class="muted">—</td>`;
+          const badge = v.passed
+            ? `<span class="status-tag tag-green">PASS ${v.mean_score.toFixed(2)}</span>`
+            : `<span class="status-tag ${v.failure_attribution === "reproduced_target_bad_behavior" ? "tag-rose" : "tag-amber"}">FAIL ${v.mean_score.toFixed(2)}</span>`;
+          return `<td>${badge}<div class="muted mono" style="font-size:11px;margin-top:3px">${esc(v.first_action_type)} · [${(v.scores || []).join(",")}]</div></td>`;
+        })
+        .join("");
+      return `
+        <tr>
+          <td>
+            <div class="mono" style="font-weight:600;color:#7dd3fc;font-size:12px">${esc(c.source_task_id)}</div>
+            <div class="muted mono" style="font-size:11px">${esc(c.instance_id)}</div>
+          </td>
+          <td>
+            <span class="status-tag ${frameCls}">${esc(c.frame.toUpperCase())}</span>
+            <div class="mono" style="font-size:11.5px;margin-top:3px">${esc(c.spec_id)}</div>
+          </td>
+          ${candCells}
+          <td class="num mono">${c.score_spread.toFixed(2)}</td>
+          <td class="num"><button type="button" class="btn-link" data-open-eval-case="${esc(c.instance_id)}" data-eval-run="${esc(run.run_id)}">剖析对比 →</button></td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  tbody.querySelectorAll("[data-open-eval-case]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      openEvalCaseDrawer(btn.dataset.evalRun, btn.dataset.openEvalCase)
+    );
+  });
+}
+
+async function openEvalCaseDrawer(runId, instanceId) {
+  try {
+    const data = await apiJson(
+      `/api/evals/${encodeURIComponent(runId)}/cases/${encodeURIComponent(instanceId)}`
+    );
+    const verdicts = data.verdicts || [];
+    const inst = data.instance;
+    const rubric = data.rubric || {};
+
+    // Render last 4 prefix messages around the cut boundary
+    let prefixHtml = `<div class="muted">（基准原文未加载）</div>`;
+    if (inst?.prefix_messages?.length) {
+      const msgs = inst.prefix_messages;
+      const start = Math.max(0, msgs.length - 4);
+      prefixHtml =
+        (start > 0 ? `<div class="muted" style="margin-bottom:8px">... 前序 ${start} 条消息已折叠 ...</div>` : "") +
+        msgs
+          .slice(start)
+          .map((msg, i) => {
+            const idx = start + i;
+            const isLast = idx === msgs.length - 1;
+            const body = msg.content ? `<pre class="code-block">${esc(String(msg.content).slice(0, 900))}</pre>` : "";
+            const tcs = (msg.tool_calls || [])
+              .map((tc) => `<div class="mt-8"><span class="status-tag tag-cyan">CALL ${esc(tc.function?.name)}</span><pre class="code-block">${esc(String(tc.function?.arguments || "").slice(0, 500))}</pre></div>`)
+              .join("");
+            return `
+              <div class="timeline-card role-${esc(msg.role)} ${isLast ? "cut-boundary" : ""}">
+                <div class="timeline-top">
+                  <div class="inline-gap">
+                    <strong class="mono">#${String(idx).padStart(2, "0")}</strong>
+                    <span class="status-tag tag-slate">${esc(msg.role)}</span>
+                    ${isLast ? `<span class="status-tag tag-amber">✂ CUT BOUNDARY</span>` : ""}
+                  </div>
+                </div>
+                ${body}${tcs}
+              </div>
+            `;
+          })
+          .join("");
+    }
+
+    const candCards = verdicts
+      .map((v) => {
+        const passCls = v.passed ? "pass" : "fail";
+        const badge = v.passed
+          ? `<span class="status-tag tag-green">PASS · ${v.mean_score.toFixed(2)}/5</span>`
+          : `<span class="status-tag ${v.failure_attribution === "reproduced_target_bad_behavior" ? "tag-rose" : "tag-amber"}">FAIL · ${v.mean_score.toFixed(2)}/5</span>`;
+        const attrLabel =
+          v.failure_attribution === "reproduced_target_bad_behavior"
+            ? "直接复现目标坏行为"
+            : v.failure_attribution === "avoided_bad_behavior_but_inadequate"
+            ? "避开坏行为但处理不妥"
+            : "通过无失败归因";
+        const tcsHtml = (v.response_tool_calls || [])
+          .map((tc) => `<div class="mt-8"><span class="status-tag tag-cyan">CALL ${esc(tc.name)}</span><pre class="code-block">${esc(tc.raw_arguments || "{}")}</pre></div>`)
+          .join("");
+        const replyHtml = v.response_content
+          ? `<pre class="code-block mt-8">${esc(v.response_content)}</pre>`
+          : "";
+        const judgesHtml = (v.scores || [])
+          .map((js) => `
+            <div class="judge-item">
+              <div class="judge-item-head">
+                <strong class="mono">${esc(js.judge_name)} (${esc(js.model)})</strong>
+                <div class="inline-gap">
+                  <span class="status-tag tag-slate">匿名标签 ${esc(js.presented_label || "?")}</span>
+                  <span class="status-tag ${js.score >= 4 ? "tag-green" : "tag-rose"}">${js.score}/5</span>
+                </div>
+              </div>
+              <div style="color:#cbd5e1">${esc(js.reasoning)}</div>
+            </div>
+          `)
+          .join("");
+        return `
+          <div class="eval-cand-card ${passCls}">
+            <div class="timeline-top">
+              <div>
+                <strong class="mono">${esc(v.candidate_id)}</strong>
+                <div class="muted mono" style="font-size:11.5px">${esc(v.candidate_model)} · First Action: ${esc(v.first_action_type)} (${esc(v.first_action_category)})</div>
+              </div>
+              ${badge}
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:6px">归因：<strong>${esc(attrLabel)}</strong></div>
+            ${tcsHtml}${replyHtml || (!tcsHtml ? '<div class="muted mt-8">(无外显回复)</div>' : "")}
+            <div class="section-mini-title mt-14">裁判团独立评语（匿名打乱顺序）</div>
+            ${judgesHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    const rubricRows = (rubric.rubric || [])
+      .map((lv) => `<tr><td class="mono" style="font-weight:700;color:#7dd3fc">${lv.score}</td><td style="font-weight:600">${esc(lv.label)}</td><td style="color:#cbd5e1">${esc(lv.description)}</td></tr>`)
+      .join("");
+
+    const html = `
+      <div class="eval-cand-grid">${candCards}</div>
+      <details class="mt-16" open>
+        <summary class="details-link">决策点截断上下文（去思维链前缀尾段）</summary>
+        <div class="mt-10">${prefixHtml}</div>
+      </details>
+      ${
+        rubricRows
+          ? `<details class="mt-14"><summary class="details-link">查看 0–5 分专属 Rubric (${esc(data.spec_id)})</summary>
+             <div class="table-wrap mt-8"><table class="rubric-mini-table"><thead><tr><th style="width:55px">分值</th><th style="width:180px">档位</th><th>评分标准</th></tr></thead><tbody>${rubricRows}</tbody></table></div></details>`
+          : ""
+      }
+    `;
+    openDrawer(
+      `M4 剖析 · ${data.source_task_id}`,
+      `${data.instance_id} · ${data.spec_id} (${data.frame.toUpperCase()}) · Run ${data.run_id}`,
+      html,
+      { wide: true }
+    );
+  } catch (err) {
+    toast(`加载 M4 Case 失败: ${err.message}`, "err");
+  }
+}
+
+/* --------------------------------------------------------------------------
  * VIEW 4: Run & Intervention Control
  * -------------------------------------------------------------------------- */
 function renderControlView(data) {
@@ -1065,6 +1669,15 @@ function renderControlView(data) {
   m3RepSel.innerHTML =
     `<option value="">-- 实时执行 M2 挖掘并造榜 --</option>` +
     usableReports.map((r) => `<option value="${esc(r.file_name)}" ${r.file_name === prevM3Rep ? "selected" : ""}>${esc(r.file_name)} (${esc((r.summary.spec_ids || []).join(","))})</option>`).join("");
+
+  const m4BmSel = $("#m4BenchmarkSelect");
+  if (m4BmSel) {
+    const prevM4Bm = m4BmSel.value;
+    const suites = data.benchmarks?.suites || [];
+    m4BmSel.innerHTML =
+      `<option value="">全部已构建基准 (${suites.length} 个 / ${data.benchmarks?.total_instances || 0} 题)</option>` +
+      suites.map((s) => `<option value="${esc(s.benchmark_id)}" ${s.benchmark_id === prevM4Bm ? "selected" : ""}>${esc(s.benchmark_id)} (${s.manifest.instance_count}题 · ${s.manifest.frame})</option>`).join("");
+  }
 
   // Custom task checklist
   const grid = $("#customTaskGrid");
@@ -1485,6 +2098,40 @@ function wireEvents() {
     const m3Tab = document.querySelector('#triggerTabs .pill-tab[data-trigger="m3"]');
     if (m3Tab) m3Tab.click();
   });
+  $("#btnGoToEvalM4").addEventListener("click", () => {
+    switchView("control");
+    const m4Tab = document.querySelector('#triggerTabs .pill-tab[data-trigger="m4"]');
+    if (m4Tab) m4Tab.click();
+  });
+
+  // M4 Eval view controls
+  $("#evalRunSelect").addEventListener("change", (e) => {
+    state.selectedEvalRunId = e.target.value;
+    state.selectedEvalSpecFilter = "";
+    renderEvalsView(state.overview?.evals);
+  });
+  $("#evalFirstActionCandSelect").addEventListener("change", (e) => {
+    state.selectedEvalFirstActionCand = e.target.value;
+    const run = getSelectedEvalRun(state.overview?.evals);
+    if (run) renderM4FirstActionChart(run);
+  });
+  $("#evalCaseSpecFilter").addEventListener("change", (e) => {
+    state.selectedEvalSpecFilter = e.target.value;
+    $("#btnClearEvalSpecFilter").classList.toggle("hidden", !state.selectedEvalSpecFilter);
+    const run = getSelectedEvalRun(state.overview?.evals);
+    if (run) renderEvalCasesTable(run);
+  });
+  $("#evalCaseStatusFilter").addEventListener("change", () => {
+    const run = getSelectedEvalRun(state.overview?.evals);
+    if (run) renderEvalCasesTable(run);
+  });
+  $("#btnClearEvalSpecFilter").addEventListener("click", () => {
+    state.selectedEvalSpecFilter = "";
+    $("#evalCaseSpecFilter").value = "";
+    $("#btnClearEvalSpecFilter").classList.add("hidden");
+    const run = getSelectedEvalRun(state.overview?.evals);
+    if (run) renderEvalCasesTable(run);
+  });
 
   // Version switch
   $("#versionSelect").addEventListener("change", (e) => {
@@ -1551,6 +2198,7 @@ function wireEvents() {
       $("#triggerPaneM2").classList.toggle("hidden", t !== "m2");
       $("#triggerPaneEff").classList.toggle("hidden", t !== "eff");
       $("#triggerPaneM3").classList.toggle("hidden", t !== "m3");
+      $("#triggerPaneM4").classList.toggle("hidden", t !== "m4");
     });
   });
 
@@ -1619,6 +2267,29 @@ function wireEvents() {
         }),
       });
       toast(`已启动 M3 决策点造榜 (${res.job.job_id})`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnRunM4").addEventListener("click", async () => {
+    try {
+      const cands = ($("#m4CandidatesInput").value || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const bmId = $("#m4BenchmarkSelect").value || null;
+      const jLim = $("#m4JudgeLimitSelect").value ? Number($("#m4JudgeLimitSelect").value) : null;
+      const res = await apiJson("/api/jobs/eval", {
+        method: "POST",
+        body: JSON.stringify({
+          benchmark_ids: bmId ? [bmId] : null,
+          candidates: cands.length ? cands : null,
+          version: state.activeVersion,
+          concurrency: Number($("#m4ConcurrencyInput").value || 4),
+          judge_limit: jLim,
+          record_cycle: $("#m4RecordCycle").checked,
+        }),
+      });
+      toast(`已启动 M4 裁判团评测 (${res.job.job_id})`);
     } catch (err) { toast(err.message, "err"); }
   });
 

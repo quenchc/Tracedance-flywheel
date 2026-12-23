@@ -500,6 +500,49 @@ class BenchmarkManifest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+FailureAttribution = Literal[
+    "reproduced_target_bad_behavior",
+    "avoided_bad_behavior_but_inadequate",
+    "none",
+]
+
+
+class CandidateSpec(BaseModel):
+    """Specification of a model or versioned AgentProfile evaluated in M4."""
+
+    candidate_id: str
+    label: str
+    model: str
+    role_name: Optional[str] = None
+    profile_version: Optional[str] = None
+    temperature: Optional[float] = None
+    max_tokens: Optional[int] = None
+    system_prompt_override: Optional[str] = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class CandidateContinuation(BaseModel):
+    """Single-turn continuation output produced by a candidate model on one BenchmarkInstance."""
+
+    instance_id: str
+    benchmark_id: str
+    spec_id: str
+    frame: BehaviorFrame
+    source_task_id: str = ""
+    candidate_id: str
+    candidate_model: str
+    content: Optional[str] = None
+    reasoning_content: Optional[str] = None
+    tool_calls: list[ToolCall] = Field(default_factory=list)
+    first_action_type: str = "text_only"
+    first_action_category: str = "text_only"
+    finish_reason: Optional[str] = None
+    latency_ms: int = 0
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    error: Optional[str] = None
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class JudgeScore(BaseModel):
     """Score assigned by one judge in the Judge Panel."""
 
@@ -507,24 +550,82 @@ class JudgeScore(BaseModel):
     model: str
     score: int = Field(ge=0, le=5)
     reasoning: str
-    failure_attribution: Optional[
-        Literal["reproduced_target_bad_behavior", "avoided_bad_behavior_but_inadequate", "none"]
-    ] = None
+    failure_attribution: Optional[FailureAttribution] = None
+    presented_label: Optional[str] = None
+    usage: Optional[TokenUsage] = None
 
 
 class InstanceVerdict(BaseModel):
     """Aggregated Judge Panel verdict for one candidate model on one benchmark instance."""
 
     instance_id: str
+    benchmark_id: str = ""
     spec_id: str
+    frame: BehaviorFrame = "action"
+    source_task_id: str = ""
     candidate_id: str
     candidate_model: str
     response_content: Optional[str] = None
+    response_reasoning_content: Optional[str] = None
     response_tool_calls: list[ToolCall] = Field(default_factory=list)
     first_action_type: str = "text_only"
+    first_action_category: str = "text_only"
     scores: list[JudgeScore] = Field(default_factory=list)
     mean_score: float = 0.0
+    pass_threshold: float = 4.0
     passed: bool = False
+    failure_attribution: FailureAttribution = "none"
+    anonymized_order: list[str] = Field(default_factory=list)
+    continuation_usage: TokenUsage = Field(default_factory=TokenUsage)
+    judge_usage: TokenUsage = Field(default_factory=TokenUsage)
+    error: Optional[str] = None
+
+
+class CandidateEvalSummary(BaseModel):
+    """Aggregated M4 evaluation diagnostics for one candidate model or agent version."""
+
+    candidate_id: str
+    label: str
+    model: str
+    profile_version: Optional[str] = None
+    total_instances: int = 0
+    passed_count: int = 0
+    failed_count: int = 0
+    error_count: int = 0
+    overall_pass_rate: float = 0.0
+    mean_score: float = 0.0
+    frame_metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    spec_metrics: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    failure_attribution: dict[str, int] = Field(default_factory=dict)
+    failure_attribution_rates: dict[str, float] = Field(default_factory=dict)
+    first_action_stats: list[dict[str, Any]] = Field(default_factory=list)
+    first_action_detail_stats: list[dict[str, Any]] = Field(default_factory=list)
+    continuation_usage: TokenUsage = Field(default_factory=TokenUsage)
+    judge_usage: TokenUsage = Field(default_factory=TokenUsage)
+    total_usage: TokenUsage = Field(default_factory=TokenUsage)
+
+
+class EvalRunReport(BaseModel):
+    """Complete persisted M4 multi-model continuation & judge-panel evaluation report."""
+
+    schema_version: str = "1.0"
+    run_id: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    benchmark_ids: list[str] = Field(default_factory=list)
+    suite_version: str = "v1"
+    source_trace_version: str = "v1_baseline"
+    pass_threshold: float = 4.0
+    candidates: list[CandidateSpec] = Field(default_factory=list)
+    judge_panel: list[dict[str, str]] = Field(default_factory=list)
+    total_instances: int = 0
+    total_continuations: int = 0
+    total_judgments: int = 0
+    candidate_summaries: list[CandidateEvalSummary] = Field(default_factory=list)
+    spec_ranking: list[dict[str, Any]] = Field(default_factory=list)
+    weakest_behaviors: list[dict[str, Any]] = Field(default_factory=list)
+    verdicts: list[InstanceVerdict] = Field(default_factory=list)
+    total_usage: TokenUsage = Field(default_factory=TokenUsage)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------

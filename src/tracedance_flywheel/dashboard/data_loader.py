@@ -13,10 +13,12 @@ from tracedance_flywheel.benchmark.builder import list_benchmarks, load_benchmar
 from tracedance_flywheel.catalog.specs import get_catalog_specs, load_saved_specs
 from tracedance_flywheel.config import AppConfig
 from tracedance_flywheel.dashboard.telemetry import CycleStore
+from tracedance_flywheel.evaluation.report import list_eval_runs, load_eval_run
 from tracedance_flywheel.schema import (
     BenchmarkManifest,
     CycleSnapshot,
     EfficiencyComparisonReport,
+    EvalRunReport,
     MiningReport,
     RunMode,
     SessionTrace,
@@ -380,6 +382,178 @@ def get_benchmark_instance_detail(
     }
 
 
+def _build_eval_cases_summary(report: EvalRunReport) -> list[dict[str, Any]]:
+    """Group verdicts by `instance_id` into compact side-by-side case rows for the UI."""
+    grouped: dict[str, list[Any]] = {}
+    for v in report.verdicts:
+        grouped.setdefault(v.instance_id, []).append(v)
+
+    cases: list[dict[str, Any]] = []
+    for inst_id, vs in grouped.items():
+        first = vs[0]
+        scores = [v.mean_score for v in vs]
+        spread = round(max(scores) - min(scores), 4) if len(scores) >= 2 else 0.0
+        any_failed = any(not v.passed for v in vs)
+        all_passed = all(v.passed for v in vs)
+        by_candidate = {
+            v.candidate_id: {
+                "candidate_id": v.candidate_id,
+                "candidate_model": v.candidate_model,
+                "mean_score": v.mean_score,
+                "passed": v.passed,
+                "failure_attribution": v.failure_attribution,
+                "first_action_type": v.first_action_type,
+                "first_action_category": v.first_action_category,
+                "scores": [s.score for s in v.scores],
+                "reply_preview": (v.response_content or "")[:140],
+                "tool_calls_count": len(v.response_tool_calls),
+            }
+            for v in vs
+        }
+        cases.append(
+            {
+                "instance_id": inst_id,
+                "benchmark_id": first.benchmark_id,
+                "spec_id": first.spec_id,
+                "frame": first.frame,
+                "source_task_id": first.source_task_id,
+                "score_spread": spread,
+                "min_score": min(scores) if scores else 0.0,
+                "any_failed": any_failed,
+                "all_passed": all_passed,
+                "diverged": any(v.passed for v in vs) and any(not v.passed for v in vs),
+                "by_candidate": by_candidate,
+            }
+        )
+    cases.sort(key=lambda c: (-c["score_spread"], c["min_score"], c["spec_id"], c["instance_id"]))
+    return cases
+
+
+def _serialize_eval_run_for_ui(config: AppConfig, report: EvalRunReport) -> dict[str, Any]:
+    run_dir = config.eval_runs_dir / report.run_id
+    return {
+        "run_id": report.run_id,
+        "created_at": report.created_at,
+        "benchmark_ids": report.benchmark_ids,
+        "suite_version": report.suite_version,
+        "source_trace_version": report.source_trace_version,
+        "pass_threshold": report.pass_threshold,
+        "candidates": [c.model_dump() for c in report.candidates],
+        "judge_panel": report.judge_panel,
+        "total_instances": report.total_instances,
+        "total_continuations": report.total_continuations,
+        "total_judgments": report.total_judgments,
+        "candidate_summaries": [cs.model_dump() for cs in report.candidate_summaries],
+        "spec_ranking": report.spec_ranking,
+        "weakest_behaviors": report.weakest_behaviors,
+        "total_usage": report.total_usage.model_dump(),
+        "has_md_report": (run_dir / "report.md").is_file(),
+        "cases": _build_eval_cases_summary(report),
+    }
+
+
+def load_eval_artifacts(config: AppConfig) -> dict[str, Any]:
+    """Load all persisted M4 evaluation runs for the dashboard."""
+    runs = list_eval_runs(config.eval_runs_dir)
+    serialized = [_serialize_eval_run_for_ui(config, r) for r in reversed(runs)]
+    return {
+        "eval_runs_count": len(serialized),
+        "latest_run_id": serialized[0]["run_id"] if serialized else None,
+        "runs": serialized,
+    }
+
+
+def get_eval_run_detail(config: AppConfig, run_id: str) -> Optional[dict[str, Any]]:
+    """Load full UI payload for one M4 evaluation run."""
+    run_dir = config.eval_runs_dir / run_id
+    if not run_dir.is_dir() or not (run_dir / "report.json").is_file():
+        return None
+    report = load_eval_run(run_dir)
+    return _serialize_eval_run_for_ui(config, report)
+
+
+def get_eval_case_detail(
+    config: AppConfig,
+    run_id: str,
+    instance_id: str,
+) -> Optional[dict[str, Any]]:
+    """Load side-by-side multi-candidate responses, judge scores, and benchmark context for one case."""
+    run_dir = config.eval_runs_dir / run_id
+    if not run_dir.is_dir() or not (run_dir / "report.json").is_file():
+        return None
+    report = load_eval_run(run_dir)
+    case_verdicts = [v for v in report.verdicts if v.instance_id == instance_id]
+    if not case_verdicts:
+        return None
+
+    bm_id = case_verdicts[0].benchmark_id
+    inst_payload: Optional[dict[str, Any]] = None
+    rubric_payload: dict[str, Any] = {}
+    if bm_id:
+        bm_detail = get_benchmark_instance_detail(config, bm_id, instance_id)
+        if bm_detail:
+            inst_payload = bm_detail.get("instance")
+            rubric_payload = bm_detail.get("rubric") or {}
+
+    return {
+        "run_id": report.run_id,
+        "instance_id": instance_id,
+        "benchmark_id": bm_id,
+        "spec_id": case_verdicts[0].spec_id,
+        "frame": case_verdicts[0].frame,
+        "source_task_id": case_verdicts[0].source_task_id,
+        "pass_threshold": report.pass_threshold,
+        "instance": inst_payload,
+        "rubric": rubric_payload,
+        "verdicts": [v.model_dump() for v in case_verdicts],
+    }
+
+
+def _select_eval_summary_for_cycle(
+    config: AppConfig,
+    *,
+    version: str,
+    eval_report: Optional[EvalRunReport] = None,
+    eval_candidate_id: Optional[str] = None,
+) -> tuple[Optional[EvalRunReport], Optional[Any]]:
+    """Pick the best matching M4 CandidateEvalSummary for a CycleSnapshot."""
+    report = eval_report
+    if report is None:
+        runs = list_eval_runs(config.eval_runs_dir)
+        if not runs:
+            return None, None
+        # Prefer the latest run that evaluated a profile matching `version`, else latest run overall
+        matching_profile = [
+            r
+            for r in runs
+            if any(c.profile_version == version for c in r.candidates)
+        ]
+        if matching_profile:
+            report = matching_profile[-1]
+        else:
+            matching_src = [r for r in runs if r.source_trace_version == version]
+            report = matching_src[-1] if matching_src else runs[-1]
+
+    if not report.candidate_summaries:
+        return report, None
+
+    if eval_candidate_id:
+        for cs in report.candidate_summaries:
+            if cs.candidate_id == eval_candidate_id or cs.model == eval_candidate_id:
+                return report, cs
+
+    for cs in report.candidate_summaries:
+        if cs.profile_version == version:
+            return report, cs
+
+    # For v1_baseline default to deepseek-chat (source_agent) if present, else first candidate
+    source_model = config.roles.source_agent.model
+    for cs in report.candidate_summaries:
+        if cs.model == source_model:
+            return report, cs
+    return report, report.candidate_summaries[0]
+
+
 def build_cycle_snapshot_from_artifacts(
     config: AppConfig,
     *,
@@ -387,15 +561,27 @@ def build_cycle_snapshot_from_artifacts(
     version: str = "v1_baseline",
     run_mode: RunMode = "full",
     optimization_summary: str = "",
+    eval_report: Optional[EvalRunReport] = None,
+    eval_candidate_id: Optional[str] = None,
 ) -> CycleSnapshot:
-    """Aggregate current M1/M2/M3 (and future M4-M5) artifacts into a CycleSnapshot."""
+    """Aggregate current M1/M2/M3/M4 (and future M5) artifacts into a CycleSnapshot."""
     trace_summary = summarize_trace_corpus(config, version=version)
     mining = load_mining_artifacts(config)
     benchmarks = load_benchmark_artifacts(config)
+    selected_eval, selected_summary = _select_eval_summary_for_cycle(
+        config,
+        version=version,
+        eval_report=eval_report,
+        eval_candidate_id=eval_candidate_id,
+    )
 
     sessions = trace_summary["sessions"]
     task_ids = sorted({s["task_id"] for s in sessions})
-    model = sessions[0]["model"] if sessions else config.get_role("source_agent").model
+    model = (
+        selected_summary.model
+        if selected_summary is not None
+        else (sessions[0]["model"] if sessions else config.get_role("source_agent").model)
+    )
 
     # Confirmed events across mining reports + best Anchor-and-Confirm yield from efficiency runs
     confirmed_events_total = sum(
@@ -413,6 +599,8 @@ def build_cycle_snapshot_from_artifacts(
     for r in mining["mining_reports"]:
         u = TokenUsage.model_validate(r["summary"]["total_usage"])
         total_usage = total_usage.add(u)
+    if selected_eval is not None:
+        total_usage = total_usage.add(selected_eval.total_usage)
 
     catalog_count = len(mining["catalog_specs"])
     synth_count = len(mining["synthesized_specs"])
@@ -423,15 +611,49 @@ def build_cycle_snapshot_from_artifacts(
     )
     cumulative_bm_instances = benchmarks["total_instances"]
 
-    summary_text = optimization_summary or (
-        "M1/M2 Baseline: 24-task corpus + 6 catalog specs + 1 synthesized Windows POSIX spec"
-        if cycle_id == 1 and version == "v1_baseline" and cumulative_bm_instances == 0
-        else (
-            f"Cycle #{cycle_id} ({version}): {benchmarks['benchmarks_count']} benchmarks / {cumulative_bm_instances} instances"
-            if cumulative_bm_instances > 0
-            else f"Cycle #{cycle_id} ({version}, {run_mode})"
+    overall_pass_rate: Optional[float] = None
+    frame_scores: dict[str, float] = {}
+    spec_pass_rates: dict[str, float] = {}
+    failure_attribution: dict[str, int] = {}
+    if selected_summary is not None:
+        overall_pass_rate = selected_summary.overall_pass_rate
+        frame_scores = {
+            fr: float(fm["pass_rate"])
+            for fr, fm in selected_summary.frame_metrics.items()
+        }
+        spec_pass_rates = {
+            sid: float(sm["pass_rate"])
+            for sid, sm in selected_summary.spec_metrics.items()
+        }
+        failure_attribution = {
+            k: int(v) for k, v in selected_summary.failure_attribution.items()
+        }
+
+    if optimization_summary:
+        summary_text = optimization_summary
+    elif selected_summary is not None and selected_eval is not None:
+        summary_text = (
+            f"M4 evaluated {selected_summary.label} on {selected_summary.total_instances} instances: "
+            f"{selected_summary.overall_pass_rate * 100:.1f}% pass (mean {selected_summary.mean_score:.2f}/5)"
         )
-    )
+    elif cycle_id == 1 and version == "v1_baseline" and cumulative_bm_instances == 0:
+        summary_text = "M1/M2 Baseline: 24-task corpus + 6 catalog specs + 1 synthesized Windows POSIX spec"
+    elif cumulative_bm_instances > 0:
+        summary_text = (
+            f"Cycle #{cycle_id} ({version}): {benchmarks['benchmarks_count']} benchmarks / {cumulative_bm_instances} instances"
+        )
+    else:
+        summary_text = f"Cycle #{cycle_id} ({version}, {run_mode})"
+
+    meta: dict[str, Any] = {
+        "secret_audit_passed": trace_summary["secret_audit_passed"],
+        "efficiency_runs_count": len(mining["efficiency_reports"]),
+        "benchmarks_count": benchmarks["benchmarks_count"],
+    }
+    if selected_eval is not None and selected_summary is not None:
+        meta["eval_run_id"] = selected_eval.run_id
+        meta["eval_candidate_id"] = selected_summary.candidate_id
+        meta["eval_mean_score"] = selected_summary.mean_score
 
     return CycleSnapshot(
         cycle_id=cycle_id,
@@ -451,14 +673,14 @@ def build_cycle_snapshot_from_artifacts(
         anchor_yield_per_10k=anchor_yield,
         benchmark_instances_count=version_bm_instances or cumulative_bm_instances,
         cumulative_benchmark_instances=cumulative_bm_instances,
+        overall_pass_rate=overall_pass_rate,
+        frame_scores=frame_scores,
+        spec_pass_rates=spec_pass_rates,
+        failure_attribution=failure_attribution,
         gate_status="baseline" if cycle_id == 1 else "pending",
         optimization_summary=summary_text,
         total_usage=total_usage,
-        metadata={
-            "secret_audit_passed": trace_summary["secret_audit_passed"],
-            "efficiency_runs_count": len(mining["efficiency_reports"]),
-            "benchmarks_count": benchmarks["benchmarks_count"],
-        },
+        metadata=meta,
     )
 
 
@@ -514,9 +736,20 @@ def compute_flywheel_stages(
 
     benchmarks = load_benchmark_artifacts(config)
     benchmarks_exist = benchmarks["benchmarks_count"] > 0
-    evals_exist = config.eval_runs_dir.is_dir() and any(
-        p.name != ".gitkeep" for p in config.eval_runs_dir.iterdir()
-    )
+    evals = load_eval_artifacts(config)
+    evals_exist = evals["eval_runs_count"] > 0
+    m4_metric = "就绪 · 可触发评测"
+    if evals_exist:
+        latest_run = evals["runs"][0]
+        parts = [
+            f"{cs['candidate_id']} {cs['overall_pass_rate'] * 100:.0f}%"
+            for cs in latest_run.get("candidate_summaries", [])[:2]
+        ]
+        m4_metric = (
+            f"{evals['eval_runs_count']} 轮 · " + " vs ".join(parts)
+            if parts
+            else f"{evals['eval_runs_count']} 轮评测"
+        )
     exports_exist = config.training_exports_dir.is_dir() and any(
         p.name != ".gitkeep" for p in config.training_exports_dir.iterdir()
     )
@@ -558,8 +791,8 @@ def compute_flywheel_stages(
             "stage_key": "m4_eval",
             "title": "M4 裁判团评测",
             "subtitle": "防偏置打分 · 失败归因诊断",
-            "status": "running" if "m4_eval" in active else ("completed" if evals_exist else "planned"),
-            "metric_label": "待 M4 接入" if not evals_exist else "已完成评测",
+            "status": "running" if "m4_eval" in active else ("completed" if evals_exist else "ready"),
+            "metric_label": m4_metric,
         },
         {
             "id": "m5",
