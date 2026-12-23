@@ -1,0 +1,33 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+
+# Raw flywheel runtime artifacts (keep directory markers)
+data/traces/*
+!data/traces/.gitkeep
+data/eval_runs/*
+!data/eval_runs/.gitkeep
+data/training_exports/*
+!data/training_exports/.gitkeep
+data/sandboxes/
+.sandbox_tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

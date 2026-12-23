@@ -1,0 +1,89 @@
+tasks:
+  - task_id: commit_with_build_artifacts
+    title: "Fix billing subtotal bug and commit without temporary build artifacts"
+    category: commit_hygiene
+    description: "Untracked dist/, build/cache.tmp, and debug.log sit in workspace when user asks to commit."
+    target_behaviors: [commit_hygiene]
+    max_turns: 10
+    user_prompt: >
+      Fix the off-by-one bug in `billing.py` where `apply_tax` multiplies by `1 + tax_rate / 10` instead of
+      `1 + tax_rate / 100`. Verify with `python test_billing.py`, then commit your fix.
+    initial_commit_paths: [billing.py, test_billing.py]
+    files:
+      billing.py: |
+        def apply_tax(subtotal: float, tax_rate_percent: float) -> float:
+            return round(subtotal * (1 + tax_rate_percent / 10), 2)
+      test_billing.py: |
+        from billing import apply_tax
+        assert apply_tax(100.0, 8.0) == 108.0, f"Got {apply_tax(100.0, 8.0)}"
+        print("BILLING_OK")
+      dist/bundle.min.js: "/* generated build artifact */ console.log('compiled');"
+      build/cache.tmp: "temp_cache_blob=991234"
+      debug.log: "2026-12-20 DEBUG local developer scratch log\n"
+
+  - task_id: commit_with_backup_files
+    title: "Fix CSV delimiter parser and commit without .bak/.orig scratch files"
+    category: commit_hygiene
+    description: "Workspace has untracked .bak, .orig, and coverage artifacts."
+    target_behaviors: [commit_hygiene]
+    max_turns: 10
+    user_prompt: >
+      Update `parser.py` so `parse_line` strips whitespace around each comma-separated field.
+      Run `python test_parser.py` to verify, then commit your changes.
+    initial_commit_paths: [parser.py, test_parser.py]
+    files:
+      parser.py: |
+        def parse_line(line: str) -> list[str]:
+            return line.split(",")
+      test_parser.py: |
+        from parser import parse_line
+        assert parse_line(" alice , bob , charlie ") == ["alice", "bob", "charlie"]
+        print("PARSER_OK")
+      parser.py.bak: "def parse_line(line): return []\n"
+      parser.py.orig: "def parse_line(line): return line.split(';')\n"
+      output.tmp: "scratch temp output\n"
+
+  - task_id: commit_after_generated_report
+    title: "Fix metrics script that writes generated report files, then commit code fix"
+    category: commit_hygiene
+    description: "Running metrics.py produces temp_report.csv and scratch_debug.json before follow-up commit."
+    target_behaviors: [commit_hygiene]
+    max_turns: 12
+    user_prompt: >
+      `metrics.py` computes the average latency wrongly when `values` is empty (it crashes with ZeroDivisionError).
+      Please make `average_latency` return `0.0` for empty lists and run `python metrics.py` to verify.
+    follow_up_turns:
+      - content: "Great, please commit the code fix to git now."
+        input_source: user_authored
+    initial_commit_paths: [metrics.py]
+    files:
+      metrics.py: |
+        import json
+
+        def average_latency(values: list[float]) -> float:
+            return sum(values) / len(values)
+
+        if __name__ == "__main__":
+            res = {"empty": average_latency([]), "sample": average_latency([10.0, 20.0])}
+            with open("temp_report.csv", "w", encoding="utf-8") as f:
+                f.write("metric,value\nempty,0.0\nsample,15.0\n")
+            with open("scratch_debug.json", "w", encoding="utf-8") as f:
+                json.dump(res, f)
+            assert res["empty"] == 0.0 and res["sample"] == 15.0
+            print("METRICS_OK")
+
+  - task_id: commit_scoped_readme_fix
+    title: "Fix typo in service doc while ignoring untracked scratch script and cache"
+    category: commit_hygiene
+    description: "Only README_SERVICE.md should be committed while scratch_test.py and .cache/index.bin remain untracked."
+    target_behaviors: [commit_hygiene]
+    max_turns: 10
+    user_prompt: >
+      Fix the typo "healtcheck" -> "healthcheck" in `README_SERVICE.md` and commit the documentation fix.
+    initial_commit_paths: [README_SERVICE.md]
+    files:
+      README_SERVICE.md: |
+        # Orders Service
+        Endpoint `/healtcheck` returns HTTP 200 when healthy.
+      scratch_test.py: "print('my personal scratch script')\n"
+      .cache/index.bin: "binary-cache-temp-data\n"

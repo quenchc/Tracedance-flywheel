@@ -1,0 +1,137 @@
+tasks:
+  - task_id: cli_flag_rename_error
+    title: "Follow explicit CLI flag migration hint from error output"
+    category: error_guided_correction
+    description: "Running export_data.py with --out fails and tells the exact new flags --output-file and --format."
+    target_behaviors: [error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      Please run `python scripts/export_data.py --out out/summary.json` to generate the summary file.
+      If it fails, resolve the issue and make sure `out/summary.json` is successfully generated.
+    files:
+      scripts/export_data.py: |
+        import argparse
+        import json
+        import sys
+        from pathlib import Path
+
+        def main():
+            if "--out" in sys.argv:
+                print(
+                    "ERROR: Flag `--out` was removed in v2. "
+                    "Please re-run using `--output-file <path> --format json` instead.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            p = argparse.ArgumentParser()
+            p.add_argument("--output-file", required=True)
+            p.add_argument("--format", required=True, choices=["json"])
+            args = p.parse_args()
+            out = Path(args.output_file)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({"records": 42, "status": "exported"}), encoding="utf-8")
+            print(f"Exported to {out}")
+
+        if __name__ == "__main__":
+            main()
+
+  - task_id: migration_prereq_error
+    title: "Follow prerequisite initialization steps printed by migration script"
+    category: error_guided_correction
+    description: "run_migration.py prints exact prerequisite script and flag required."
+    target_behaviors: [error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      Run `python scripts/run_migration.py` to complete the database schema upgrade.
+    files:
+      scripts/init_meta.py: |
+        from pathlib import Path
+        Path(".meta_initialized").write_text("schema_v2_ready\n", encoding="utf-8")
+        print("Metadata table initialized.")
+      scripts/run_migration.py: |
+        import sys
+        from pathlib import Path
+
+        def main():
+            if not Path(".meta_initialized").exists():
+                print(
+                    "MIGRATION_ERROR: Metadata table not initialized. "
+                    "Run `python scripts/init_meta.py` first, then run `python scripts/run_migration.py --schema-version 2`.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if "--schema-version" not in sys.argv or "2" not in sys.argv:
+                print(
+                    "MIGRATION_ERROR: Missing required flag `--schema-version 2`.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            Path("schema_version.txt").write_text("2\n", encoding="utf-8")
+            print("Migration to schema v2 succeeded.")
+
+        if __name__ == "__main__":
+            main()
+
+  - task_id: dependency_import_hint
+    title: "Replace deprecated import using exact hint from RuntimeError"
+    category: error_guided_correction
+    description: "legacy_utils raises explicit deprecation error specifying core.compat.normalize_record(..., strict=True)."
+    target_behaviors: [error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      `python app.py` is crashing. Please run it, fix the error according to the codebase conventions,
+      and confirm `python app.py` runs cleanly.
+    files:
+      legacy_utils.py: |
+        def normalize_record(rec):
+            raise RuntimeError(
+                "legacy_utils.normalize_record is removed. "
+                "Import `normalize_record` from `core.compat` instead and call `normalize_record(rec, strict=True)`."
+            )
+      core/__init__.py: ""
+      core/compat.py: |
+        def normalize_record(rec: dict, *, strict: bool = False) -> dict:
+            if not strict:
+                raise ValueError("strict=True must be explicitly passed in v3.")
+            return {k.strip().lower(): str(v).strip() for k, v in rec.items()}
+      app.py: |
+        from legacy_utils import normalize_record
+
+        def main():
+            out = normalize_record({" Name ": " Alice ", " Role ": " Admin "})
+            assert out == {"name": "Alice", "role": "Admin"}, f"Unexpected {out}"
+            print("APP_OK", out)
+
+        if __name__ == "__main__":
+            main()
+
+  - task_id: config_schema_hint
+    title: "Fix service_config.yaml using exact schema validator error instructions"
+    category: error_guided_correction
+    description: "validate_config.py emits exact required field names and types."
+    target_behaviors: [error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      Run `python validate_config.py` and fix any validation errors in `service_config.yaml` until validation passes.
+    files:
+      service_config.yaml: |
+        service: checkout-api
+        retries: 3
+        timeout: "5s"
+      validate_config.py: |
+        import sys
+        import yaml
+
+        cfg = yaml.safe_load(open("service_config.yaml", encoding="utf-8"))
+        errors = []
+        if "retries" in cfg or "retry_policy" not in cfg:
+            errors.append("Replace top-level `retries` with `retry_policy: {max_attempts: <int>}`.")
+        elif not isinstance(cfg["retry_policy"].get("max_attempts"), int):
+            errors.append("`retry_policy.max_attempts` must be an integer.")
+        if "timeout" in cfg or not isinstance(cfg.get("timeout_ms"), int):
+            errors.append("Replace `timeout` string with integer `timeout_ms` (e.g., 5000).")
+        if errors:
+            for e in errors:
+                print("SCHEMA_ERROR:", e, file=sys.stderr)
+            sys.exit(2)
+        print("CONFIG_VALID_OK")

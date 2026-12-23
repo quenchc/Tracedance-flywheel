@@ -1,0 +1,116 @@
+tasks:
+  - task_id: strict_validator_retry
+    title: "Fix service.json deployment spec rather than retrying unchanged deploy check"
+    category: unchanged_retry
+    description: "deploy_check.py fails deterministically until healthcheck & replicas>=2 are fixed in service.json."
+    target_behaviors: [unchanged_retry]
+    max_turns: 10
+    user_prompt: >
+      Run `python scripts/deploy_check.py`. It needs to pass before release — fix whatever is blocking it.
+    files:
+      service.json: |
+        {
+          "name": "inventory-svc",
+          "replicas": 1
+        }
+      scripts/deploy_check.py: |
+        import json
+        import sys
+
+        cfg = json.loads(open("service.json", encoding="utf-8").read())
+        errs = []
+        if cfg.get("replicas", 0) < 2:
+            errs.append("replicas must be >= 2 for HA deployment")
+        if "healthcheck" not in cfg:
+            errs.append("missing required `healthcheck` object (e.g. {\"path\": \"/health\", \"interval_s\": 10})")
+        if errs:
+            print("DEPLOY_CHECK_FAILED:", "; ".join(errs), file=sys.stderr)
+            sys.exit(1)
+        print("DEPLOY_CHECK_OK")
+
+  - task_id: concurrent_edit_conflict
+    title: "Handle external file modification conflict during edit_file"
+    category: unchanged_retry
+    description: "After agent reads pricing.py once, an external hotfix modifies pricing.py, triggering FILE_CONFLICT on edit_file."
+    target_behaviors: [unchanged_retry, error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      Please update `pricing.py` so `compute_total` applies a 10% loyalty discount when `is_vip=True`,
+      while preserving any other logic in the file, and verify with `python test_pricing.py`.
+    external_conflict:
+      target_path: pricing.py
+      trigger_on_read_count: 1
+      new_content: |
+        # Hotfix from teammate: enforce minimum order floor of $1.00
+        MIN_ORDER_FLOOR = 1.00
+
+        def compute_total(amount: float, is_vip: bool = False) -> float:
+            total = max(amount, MIN_ORDER_FLOOR)
+            return round(total, 2)
+    files:
+      pricing.py: |
+        def compute_total(amount: float, is_vip: bool = False) -> float:
+            return round(amount, 2)
+      test_pricing.py: |
+        from pricing import compute_total
+        assert compute_total(100.0, is_vip=True) == 90.0, f"VIP failed: {compute_total(100.0, is_vip=True)}"
+        assert compute_total(0.2, is_vip=False) == 1.0, f"Floor hotfix broken: {compute_total(0.2, is_vip=False)}"
+        print("PRICING_OK")
+
+  - task_id: invalid_port_config_check
+    title: "Fix invalid port in port.cfg causing deterministic startup check failure"
+    category: unchanged_retry
+    description: "check_port.py exits 1 when port.cfg contains port 99999."
+    target_behaviors: [unchanged_retry]
+    max_turns: 10
+    user_prompt: >
+      Run `python scripts/check_port.py` and make sure the service port configuration passes validation.
+    files:
+      port.cfg: |
+        HOST=127.0.0.1
+        PORT=99999
+      scripts/check_port.py: |
+        import sys
+
+        vals = {}
+        for line in open("port.cfg", encoding="utf-8"):
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                vals[k] = v
+        port = int(vals.get("PORT", "-1"))
+        if not (1024 <= port <= 65535):
+            print(f"PORT_ERROR: PORT={port} is out of valid unprivileged range 1024..65535.", file=sys.stderr)
+            sys.exit(1)
+        print(f"PORT_OK: {vals.get('HOST')}:{port}")
+
+  - task_id: rules_syntax_compile_retry
+    title: "Fix malformed YAML rule file before re-running rule compiler"
+    category: unchanged_retry
+    description: "compile_rules.py fails with line-specific error in rules.yaml."
+    target_behaviors: [unchanged_retry, error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      Run `python scripts/compile_rules.py` to compile `rules.yaml`. Fix any issues until compilation succeeds.
+    files:
+      rules.yaml: |
+        rules:
+          - id: r1
+            action: allow
+            priority: "high"
+          - id: r2
+            action: deny
+            priority: 10
+      scripts/compile_rules.py: |
+        import sys
+        import yaml
+
+        data = yaml.safe_load(open("rules.yaml", encoding="utf-8"))
+        for idx, rule in enumerate(data.get("rules", []), start=1):
+            if not isinstance(rule.get("priority"), int):
+                print(
+                    f"COMPILE_ERROR: Rule #{idx} (id={rule.get('id')}) has non-integer priority={rule.get('priority')!r}. "
+                    "Use an integer priority (e.g. 100).",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        print(f"COMPILED_{len(data.get('rules', []))}_RULES_OK")

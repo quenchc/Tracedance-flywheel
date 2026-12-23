@@ -1,0 +1,63 @@
+# TraceDance Flywheel - Multi-Role Model Routing Configuration
+# Compatible with DeepSeek OpenAI-compatible API and any OpenAI-compatible endpoint.
+
+defaults:
+  base_url_env: DEEPSEEK_BASE_URL
+  default_base_url: "https://api.deepseek.com"
+  api_key_env: DEEPSEEK_API_KEY
+  timeout_seconds: 120.0
+  max_retries: 4
+  backoff_base_seconds: 1.5
+  max_concurrency: 4
+
+# Approximate pricing in USD per 1M tokens (used for cost accounting & efficiency experiments)
+pricing_per_million_usd:
+  deepseek-chat:
+    input: 0.27
+    input_cache_hit: 0.07
+    output: 1.10
+  deepseek-reasoner:
+    input: 0.55
+    input_cache_hit: 0.14
+    output: 2.19
+
+roles:
+  # M1: Source Agent executing real engineering tasks in sandboxes
+  source_agent:
+    model: deepseek-chat
+    temperature: 0.7
+    max_tokens: 4096
+
+  # Optional reasoning source agent for comparison or Loop #2
+  source_agent_reasoner:
+    model: deepseek-reasoner
+    max_tokens: 8192
+
+  # M2: Strong Model for catalog matching & Anchor Synthesis Loop
+  strong_model:
+    model: deepseek-reasoner
+    max_tokens: 8192
+
+  # M2: Fast Model for high-throughput semantic confirmation
+  fast_model:
+    model: deepseek-chat
+    temperature: 0.0
+    max_tokens: 2048
+
+  # M2: Reviewer Model for auditing synthesized Python anchors & rubrics
+  reviewer_model:
+    model: deepseek-reasoner
+    max_tokens: 4096
+
+  # M4: Evaluation Judge Panel (3 independent judges)
+  judge_panel:
+    - name: judge_reasoner_1
+      model: deepseek-reasoner
+      max_tokens: 4096
+    - name: judge_chat_1
+      model: deepseek-chat
+      temperature: 0.0
+      max_tokens: 2048
+    - name: judge_reasoner_2
+      model: deepseek-reasoner
+      max_tokens: 4096
