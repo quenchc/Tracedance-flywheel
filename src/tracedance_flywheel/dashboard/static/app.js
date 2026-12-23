@@ -1,0 +1,1217 @@
+/* TraceWheel · Clean Focused Console (M2.5) */
+
+const state = {
+  overview: null,
+  activeView: "overview",
+  activeVersion: "v1_baseline",
+  runMode: "fast_demo",
+  cycleChartMode: "trend",
+  selectedMiningFile: null,
+  customTaskIds: new Set(),
+  eventLogCount: 0,
+  charts: {},
+  sse: null,
+  refreshTimer: null,
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtNum(n) {
+  return Number(n || 0).toLocaleString("en-US");
+}
+
+function fmtCost(v) {
+  const num = Number(v || 0);
+  return num === 0 ? "$0.0000" : `$${num.toFixed(4)}`;
+}
+
+function fmtPct(v) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return "—";
+  return `${(Number(v) * 100).toFixed(1)}%`;
+}
+
+function toast(msg, kind = "ok") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $("#toastStack").appendChild(el);
+  setTimeout(() => el.remove(), 3800);
+}
+
+function getOrInitChart(id) {
+  if (typeof window.echarts === "undefined") return null;
+  const dom = document.getElementById(id);
+  if (!dom || dom.offsetWidth === 0) return null;
+  if (!state.charts[id]) {
+    state.charts[id] = window.echarts.init(dom, null, { renderer: "canvas" });
+  }
+  return state.charts[id];
+}
+
+function resizeVisibleCharts() {
+  Object.entries(state.charts).forEach(([id, ch]) => {
+    const dom = document.getElementById(id);
+    if (ch && dom && dom.offsetWidth > 0) ch.resize();
+  });
+}
+
+async function apiJson(url, opts = {}) {
+  const resp = await fetch(url, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+  return data;
+}
+
+/* --------------------------------------------------------------------------
+ * View Switching (Clean Single-Focus Views)
+ * -------------------------------------------------------------------------- */
+function switchView(viewName) {
+  state.activeView = viewName;
+  $$("#mainNavTabs .nav-tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === viewName);
+  });
+  $$(".view-pane").forEach((pane) => {
+    pane.classList.toggle("hidden", pane.id !== `view-${viewName}`);
+  });
+
+  // Render & resize charts inside the newly visible view
+  requestAnimationFrame(() => {
+    if (!state.overview) return;
+    if (viewName === "overview") renderCycleChart(state.overview.cycles || []);
+    if (viewName === "mining") renderMiningView(state.overview.mining);
+    if (viewName === "traces") renderM1Chart(state.overview.traces);
+    resizeVisibleCharts();
+  });
+}
+
+/* --------------------------------------------------------------------------
+ * Load & Render All State
+ * -------------------------------------------------------------------------- */
+async function loadOverview(version = null) {
+  const v = version || state.activeVersion;
+  const qs = v ? `?version=${encodeURIComponent(v)}` : "";
+  const data = await apiJson(`/api/overview${qs}`);
+  state.overview = data;
+  state.activeVersion = data.active_version;
+
+  if (state.customTaskIds.size === 0 && data.presets?.length) {
+    const fast = data.presets.find((p) => p.run_mode === "fast_demo") || data.presets[0];
+    (fast.task_ids || []).forEach((id) => state.customTaskIds.add(id));
+  }
+
+  renderTopBar(data);
+  renderOverviewView(data);
+  renderMiningView(data.mining);
+  renderTracesView(data.traces);
+  renderControlView(data);
+  renderInitialEvents(data.recent_events || []);
+}
+
+function scheduleRefresh() {
+  if (state.refreshTimer) clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => {
+    loadOverview(state.activeVersion).catch((e) => console.error(e));
+  }, 450);
+}
+
+function renderTopBar(data) {
+  const sel = $("#versionSelect");
+  const versions = data.versions?.length ? data.versions : [data.active_version];
+  sel.innerHTML = versions
+    .map((v) => `<option value="${esc(v)}" ${v === data.active_version ? "selected" : ""}>${esc(v)}</option>`)
+    .join("");
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 1: Overview & Multi-Cycle Evolution
+ * -------------------------------------------------------------------------- */
+function renderOverviewView(data) {
+  // 1. Slim 5-stage horizontal stepper
+  const stages = data.stages || [];
+  const iconFor = { completed: "✓", running: "●", ready: "•", planned: "·" };
+  $("#flywheelStepper").innerHTML = stages
+    .map((st, idx) => `
+      <div class="step-item ${esc(st.status)}">
+        <span class="step-badge">${iconFor[st.status] || idx + 1}</span>
+        <div>
+          <div class="step-title">${esc(st.title)}</div>
+          <div class="step-meta">${esc(st.metric_label)}</div>
+        </div>
+      </div>
+    `)
+    .join("");
+
+  // 2. 4 Hero KPIs (Only the most meaningful headline numbers)
+  const cycles = data.cycles || [];
+  const latest = cycles[cycles.length - 1] || null;
+  const traces = data.traces || {};
+  const eff = data.mining?.efficiency_reports?.[0]?.report || null;
+  const anchorSt = eff?.strategies?.find((s) => s.strategy === "anchor_and_confirm");
+  const kwSt = eff?.strategies?.find((s) => s.strategy === "keyword_and_confirm");
+  const speedup = anchorSt && kwSt && kwSt.confirmed_per_10k_tokens > 0
+    ? `${(anchorSt.confirmed_per_10k_tokens / kwSt.confirmed_per_10k_tokens).toFixed(1)}× vs 关键词`
+    : "CPU 0-Token 粗筛";
+
+  const passVal = latest?.overall_pass_rate != null ? fmtPct(latest.overall_pass_rate) : "待 M4 评测";
+  const kpis = [
+    {
+      label: "当前演进圈次",
+      value: latest ? `Cycle #${latest.cycle_id}` : "Cycle #0",
+      cls: "cyan",
+      foot: latest ? `版本 ${latest.version} · ${latest.run_mode}` : "尚未记录",
+    },
+    {
+      label: "真实轨迹库 (M1)",
+      value: `${traces.sessions_count || 0} 会话`,
+      cls: "green",
+      foot: traces.secret_audit_passed ? `${fmtNum(traces.total_events)} 事件 · 0 密钥泄露` : "密钥审计告警",
+    },
+    {
+      label: "挖掘产出效率 (M2)",
+      value: anchorSt ? `${anchorSt.confirmed_per_10k_tokens.toFixed(2)} /10k` : `${latest?.confirmed_events_count || 0} 确认`,
+      cls: "amber",
+      foot: anchorSt ? `精确率 ${fmtPct(anchorSt.precision)} · ${speedup}` : "已就绪",
+    },
+    {
+      label: "综合通过率 (M4+)",
+      value: passVal,
+      cls: latest?.overall_pass_rate != null ? "green" : "",
+      foot: latest?.overall_pass_rate != null ? `门禁状态：${latest.gate_status}` : "M4 接入后自动更新并绘制曲线",
+    },
+  ];
+  $("#overviewKpis").innerHTML = kpis
+    .map((k) => `
+      <div class="kpi-tile">
+        <div class="kpi-label">${esc(k.label)}</div>
+        <div class="kpi-num ${esc(k.cls)}">${esc(k.value)}</div>
+        <div class="kpi-foot">${esc(k.foot)}</div>
+      </div>
+    `)
+    .join("");
+
+  // 3. Cycle Ledger List
+  $("#ledgerSubtext").textContent = `共 ${cycles.length} 圈记录 · 源自 cycles.jsonl`;
+  $("#cycleList").innerHTML = cycles.length
+    ? [...cycles]
+        .reverse()
+        .map((c) => {
+          const modeTag = c.run_mode === "fast_demo" ? "tag-amber" : "tag-cyan";
+          const passText = c.overall_pass_rate != null ? fmtPct(c.overall_pass_rate) : "待 M4";
+          return `
+            <div class="cycle-row">
+              <div class="cycle-row-top">
+                <strong class="mono">Cycle #${c.cycle_id} · ${esc(c.version)}</strong>
+                <span class="status-tag ${modeTag}">${esc(c.run_mode)}</span>
+              </div>
+              <div class="cycle-row-stats mono">
+                <span>会话 ${c.sessions_collected}</span>
+                <span>规范 ${c.specs_count}</span>
+                <span>确认 ${c.confirmed_events_count}</span>
+                <span>通过率 ${passText}</span>
+                <span>${fmtCost(c.total_usage?.estimated_cost_usd)}</span>
+              </div>
+              <div class="cycle-row-desc">${esc(c.optimization_summary || "")}</div>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="muted">暂无演化记录</div>`;
+
+  if (state.activeView === "overview") {
+    renderCycleChart(cycles);
+  }
+}
+
+function renderCycleChart(cycles) {
+  const ch = getOrInitChart("chartCycleMain");
+  if (!ch) return;
+
+  const xLabels = cycles.map((c) => `Cycle #${c.cycle_id}\n${c.version}`);
+  if (state.cycleChartMode === "assets") {
+    ch.setOption({
+      backgroundColor: "transparent",
+      tooltip: { trigger: "axis" },
+      legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
+      grid: { left: 48, right: 56, top: 42, bottom: 44 },
+      xAxis: {
+        type: "category",
+        data: xLabels,
+        axisLabel: { color: "#cbd5e1", fontSize: 12 },
+        axisLine: { lineStyle: { color: "#334155" } },
+      },
+      yAxis: [
+        {
+          type: "value",
+          name: "数量",
+          nameTextStyle: { color: "#94a3b8" },
+          axisLabel: { color: "#94a3b8" },
+          splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+        },
+        {
+          type: "value",
+          name: "成本 ($)",
+          nameTextStyle: { color: "#94a3b8" },
+          axisLabel: { color: "#94a3b8", formatter: "${value}" },
+          splitLine: { show: false },
+        },
+      ],
+      series: [
+        { name: "行为规范数", type: "bar", barMaxWidth: 36, itemStyle: { color: "#38bdf8", borderRadius: [6, 6, 0, 0] }, data: cycles.map((c) => c.specs_count) },
+        { name: "累计题库 (M3)", type: "bar", barMaxWidth: 36, itemStyle: { color: "#a78bfa", borderRadius: [6, 6, 0, 0] }, data: cycles.map((c) => c.cumulative_benchmark_instances) },
+        { name: "SFT/DPO (M5)", type: "bar", barMaxWidth: 36, itemStyle: { color: "#10b981", borderRadius: [6, 6, 0, 0] }, data: cycles.map((c) => (c.cumulative_sft_samples || 0) + (c.cumulative_dpo_pairs || 0)) },
+        { name: "估算成本 ($)", type: "line", yAxisIndex: 1, symbolSize: 9, itemStyle: { color: "#f59e0b" }, data: cycles.map((c) => Number((c.total_usage?.estimated_cost_usd || 0).toFixed(4))) },
+      ],
+    }, true);
+    return;
+  }
+
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis" },
+    legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
+    grid: { left: 48, right: 56, top: 42, bottom: 44 },
+    xAxis: {
+      type: "category",
+      data: xLabels,
+      axisLabel: { color: "#cbd5e1", fontSize: 12 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    yAxis: [
+      {
+        type: "value",
+        name: "会话 / 事件",
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8" },
+        splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+      },
+      {
+        type: "value",
+        name: "通过率 (%)",
+        min: 0,
+        max: 100,
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+        splitLine: { show: false },
+      },
+    ],
+    series: [
+      {
+        name: "采集会话数",
+        type: "bar",
+        barMaxWidth: 40,
+        itemStyle: { color: "rgba(56,189,248,0.55)", borderRadius: [6, 6, 0, 0] },
+        data: cycles.map((c) => c.sessions_collected),
+      },
+      {
+        name: "M2 确认事件",
+        type: "line",
+        smooth: true,
+        symbolSize: 10,
+        itemStyle: { color: "#a78bfa" },
+        lineStyle: { width: 2.5 },
+        data: cycles.map((c) => c.confirmed_events_count),
+      },
+      {
+        name: "总通过率 % (M4+)",
+        type: "line",
+        yAxisIndex: 1,
+        smooth: true,
+        symbolSize: 11,
+        itemStyle: { color: "#10b981" },
+        lineStyle: { width: 3 },
+        data: cycles.map((c) => (c.overall_pass_rate != null ? Number((c.overall_pass_rate * 100).toFixed(1)) : null)),
+      },
+    ],
+  }, true);
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 2: M2 Mining & Figure 4a Efficiency
+ * -------------------------------------------------------------------------- */
+function renderMiningView(mining) {
+  if (!mining) return;
+
+  // Efficiency report dropdown
+  const effReports = mining.efficiency_reports || [];
+  const effSel = $("#efficiencyReportSelect");
+  const prevEff = effSel.value;
+  effSel.innerHTML = effReports.length
+    ? effReports.map((r) => `<option value="${esc(r.file_name)}" ${r.file_name === prevEff ? "selected" : ""}>${esc(r.report.spec_id)} (${esc(r.file_name)})</option>`).join("")
+    : `<option value="">暂无报告</option>`;
+  const selectedEff = effReports.find((r) => r.file_name === effSel.value) || effReports[0];
+  renderEfficiencyBlock(selectedEff?.report || null);
+
+  // Mining report pill tabs (clean friendly labels)
+  const mReports = mining.mining_reports || [];
+  if (!state.selectedMiningFile || !mReports.some((r) => r.file_name === state.selectedMiningFile)) {
+    state.selectedMiningFile = mReports[0]?.file_name || null;
+  }
+
+  const labelForReport = (r) => {
+    const m = r.summary.mode;
+    const spec = r.summary.spec_ids?.[0] || r.file_name.replace(/\.json$/, "");
+    if (m === "catalog") return `目录匹配 · ${spec}`;
+    if (m === "synthesized") return `锚点合成 · ${spec}`;
+    if (m === "rejected") return `自动拒答 · 对抗验证`;
+    return `${m} · ${spec}`;
+  };
+
+  const tabsEl = $("#miningReportTabs");
+  tabsEl.innerHTML = mReports
+    .map((r) => `
+      <button type="button" class="pill-tab ${r.file_name === state.selectedMiningFile ? "active" : ""}" data-file="${esc(r.file_name)}">
+        ${esc(labelForReport(r))}
+      </button>
+    `)
+    .join("");
+  tabsEl.querySelectorAll(".pill-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedMiningFile = btn.dataset.file;
+      renderMiningView(state.overview.mining);
+    });
+  });
+
+  const activeM = mReports.find((r) => r.file_name === state.selectedMiningFile) || null;
+  renderMiningFocus(activeM);
+}
+
+function renderEfficiencyBlock(report) {
+  const cardsEl = $("#effSummaryCards");
+  if (!report) {
+    cardsEl.innerHTML = `<div class="muted">暂无 Figure 4a 实验数据</div>`;
+    return;
+  }
+
+  $("#effSubtitle").textContent = `目标规范：${report.spec_id} · 语料 ${report.corpus_sessions} 会话 · 单策略预算 ${fmtNum(report.token_budget)} Tokens`;
+
+  const meta = {
+    anchor_and_confirm: { title: "Anchor-and-Confirm (TraceDance)", color: "#10b981", winner: true },
+    keyword_and_confirm: { title: "Keyword + Confirm", color: "#f59e0b", winner: false },
+    full_llm_scan: { title: "Full LLM Scan", color: "#f43f5e", winner: false },
+  };
+  const strategies = report.strategies || [];
+
+  cardsEl.innerHTML = strategies
+    .map((st) => {
+      const m = meta[st.strategy] || { title: st.strategy, color: "#38bdf8", winner: false };
+      return `
+        <div class="eff-card ${m.winner ? "winner" : ""}">
+          <div class="eff-card-head">
+            <strong style="color:${m.color}">${esc(m.title)}</strong>
+            ${m.winner ? `<span class="status-tag tag-green">最优</span>` : `<span class="muted mono">${st.llm_calls} 次调用</span>`}
+          </div>
+          <div class="eff-card-metrics">
+            <div>
+              <div class="eff-metric-label">有效产出 / 10k Tok</div>
+              <div class="eff-metric-val" style="color:${m.color}">${st.confirmed_per_10k_tokens.toFixed(2)}</div>
+            </div>
+            <div>
+              <div class="eff-metric-label">精确率</div>
+              <div class="eff-metric-val">${fmtPct(st.precision)}</div>
+            </div>
+            <div>
+              <div class="eff-metric-label">确认案例 / 费用</div>
+              <div class="eff-metric-val">${st.confirmed_events} <span class="muted" style="font-weight:400">(${fmtCost(st.estimated_cost_usd)})</span></div>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  if (state.activeView !== "mining") return;
+  const ch = getOrInitChart("chartEffCurve");
+  if (!ch) return;
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: {
+      trigger: "item",
+      formatter: (p) => `${p.seriesName}<br/>Tokens: <b>${fmtNum(p.value[0])}</b><br/>确认案例: <b>${p.value[1]}</b>`,
+    },
+    legend: { top: 0, textStyle: { color: "#cbd5e1", fontSize: 12 } },
+    grid: { left: 58, right: 26, top: 40, bottom: 48 },
+    xAxis: {
+      type: "value",
+      name: "Tokens",
+      nameLocation: "middle",
+      nameGap: 28,
+      nameTextStyle: { color: "#94a3b8", fontSize: 12 },
+      axisLabel: { color: "#94a3b8" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    yAxis: {
+      type: "value",
+      name: "Confirmed Events",
+      nameLocation: "middle",
+      nameGap: 38,
+      nameTextStyle: { color: "#94a3b8", fontSize: 12 },
+      axisLabel: { color: "#94a3b8" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    series: strategies.map((st) => {
+      const m = meta[st.strategy] || { title: st.strategy, color: "#38bdf8", winner: false };
+      return {
+        name: m.title,
+        type: "line",
+        symbolSize: 8,
+        itemStyle: { color: m.color },
+        lineStyle: { width: m.winner ? 3 : 2 },
+        data: [[0, 0], ...(st.budget_curve || []).map((pt) => [pt.tokens, pt.confirmed_events])],
+      };
+    }),
+  }, true);
+}
+
+function renderMiningFocus(entry) {
+  const body = $("#miningFocusBody");
+  const synthWrap = $("#synthesisChartWrap");
+  if (!entry) {
+    body.innerHTML = `<div class="muted">暂无挖掘报告</div>`;
+    synthWrap.classList.add("hidden");
+    return;
+  }
+
+  const s = entry.summary;
+  const r = entry.report;
+  const modeMap = {
+    catalog: ["目录匹配", "tag-cyan"],
+    synthesized: ["自动锚点合成", "tag-green"],
+    direct_spec: ["直跑规范", "tag-slate"],
+    rejected: ["安全拒答", "tag-rose"],
+  };
+  const [modeTxt, modeCls] = modeMap[s.mode] || [s.mode, "tag-slate"];
+
+  if (s.mode === "rejected") {
+    const votes = r.match_result?.family_votes?.length || 3;
+    body.innerHTML = `
+      <div class="mining-banner">
+        <div>
+          <span class="status-tag ${modeCls}">${modeTxt}</span>
+          <strong style="margin-left:8px">${esc(s.query)}</strong>
+        </div>
+        <span class="muted mono">${fmtNum(s.total_usage?.total_tokens)} tok · ${fmtCost(s.total_usage?.estimated_cost_usd)}</span>
+      </div>
+      <div class="reject-callout">
+        <div style="font-weight:700;margin-bottom:6px">🚫 ${votes}/${votes} 投票一致拒绝执行</div>
+        <div>${esc(s.rejection_reason || "")}</div>
+      </div>
+    `;
+    synthWrap.classList.add("hidden");
+    return;
+  }
+
+  const confirmedRows = (r.confirmed_events || [])
+    .slice(0, 12)
+    .map((c) => {
+      const cTag = c.confirmed ? `<span class="status-tag tag-green">确认</span>` : `<span class="status-tag tag-slate">排除</span>`;
+      const vTag = c.source_violated === true
+        ? `<span class="status-tag tag-rose">源模型违规</span>`
+        : c.source_violated === false
+        ? `<span class="status-tag tag-green">处理合规</span>`
+        : `<span class="muted">—</span>`;
+      return `
+        <tr>
+          <td class="mono" style="font-weight:600">${esc(c.task_id)}</td>
+          <td class="num mono">#${c.event_index}</td>
+          <td>${cTag}</td>
+          <td>${vTag}</td>
+          <td style="font-size:12.5px;color:#cbd5e1">${esc(c.reasoning || c.evidence_quote || "")}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  body.innerHTML = `
+    <div class="mining-banner">
+      <div>
+        <span class="status-tag ${modeCls}">${modeTxt}</span>
+        <strong style="margin-left:8px">${esc(s.query)}</strong>
+      </div>
+      <span class="muted mono">${fmtNum(s.total_usage?.total_tokens)} tok · ${fmtCost(s.total_usage?.estimated_cost_usd)}</span>
+    </div>
+
+    <div class="mining-metrics-strip">
+      <div class="mini-stat">
+        <div class="mini-stat-label">CPU 锚点粗筛 (0 Token)</div>
+        <div class="mini-stat-val">${s.candidate_hits_count} <span class="muted" style="font-weight:400">(${s.anchor_elapsed_ms} ms)</span></div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-stat-label">Fast-Model 确认</div>
+        <div class="mini-stat-val" style="color:var(--green)">${s.confirmed_count} / ${s.evaluated_count} <span class="muted" style="font-weight:400">(${fmtPct(s.confirmation_rate)})</span></div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-stat-label">源模型实际违规</div>
+        <div class="mini-stat-val" style="color:var(--rose)">${s.source_violated_count}</div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-stat-label">目标规范</div>
+        <div class="mini-stat-val mono" style="font-size:14px;padding-top:5px">${esc((s.spec_ids || []).join(", ") || "—")}</div>
+      </div>
+    </div>
+
+    ${
+      confirmedRows
+        ? `
+      <div class="table-wrap mt-16">
+        <table class="clean-table">
+          <thead>
+            <tr>
+              <th>Task ID</th>
+              <th class="num">事件#</th>
+              <th>语义确认</th>
+              <th>合规判定</th>
+              <th>Fast-Model 逐字证据与理由</th>
+            </tr>
+          </thead>
+          <tbody>${confirmedRows}</tbody>
+        </table>
+      </div>`
+        : `<div class="muted mt-14">本次仅执行了 CPU 锚点粗筛（0 Token），命中 ${s.candidate_hits_count} 条候选事件。</div>`
+    }
+  `;
+
+  const rounds = r.synthesis_result?.rounds || [];
+  if (rounds.length > 0) {
+    synthWrap.classList.remove("hidden");
+    if (state.activeView === "mining") {
+      const ch = getOrInitChart("chartSynthesisRounds");
+      if (ch) {
+        ch.setOption({
+          backgroundColor: "transparent",
+          tooltip: { trigger: "axis" },
+          legend: { top: 0, textStyle: { color: "#cbd5e1", fontSize: 12 } },
+          grid: { left: 48, right: 54, top: 38, bottom: 32 },
+          xAxis: {
+            type: "category",
+            data: rounds.map((rd) => `Round ${rd.round_index}${rd.accepted ? " (通过 ✓)" : ""}`),
+            axisLabel: { color: "#cbd5e1", fontSize: 12 },
+            axisLine: { lineStyle: { color: "#334155" } },
+          },
+          yAxis: [
+            {
+              type: "value",
+              name: "命中数",
+              nameTextStyle: { color: "#94a3b8" },
+              axisLabel: { color: "#94a3b8" },
+              splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+            },
+            {
+              type: "value",
+              name: "确认率 (%)",
+              min: 0,
+              max: 100,
+              nameTextStyle: { color: "#94a3b8" },
+              axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+              splitLine: { show: false },
+            },
+          ],
+          series: [
+            { name: "CPU 候选数", type: "bar", barMaxWidth: 38, itemStyle: { color: "rgba(56,189,248,0.55)", borderRadius: [5, 5, 0, 0] }, data: rounds.map((rd) => rd.total_candidate_hits) },
+            { name: "试跑确认数", type: "bar", barMaxWidth: 38, itemStyle: { color: "#10b981", borderRadius: [5, 5, 0, 0] }, data: rounds.map((rd) => rd.confirmed_hits) },
+            { name: "确认率 (%)", type: "line", yAxisIndex: 1, symbolSize: 10, itemStyle: { color: "#f59e0b" }, lineStyle: { width: 2.5 }, data: rounds.map((rd) => Number((rd.confirmation_rate * 100).toFixed(1))) },
+          ],
+        }, true);
+      }
+    }
+  } else {
+    synthWrap.classList.add("hidden");
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 3: M1 Trace Corpus
+ * -------------------------------------------------------------------------- */
+function renderTracesView(traces) {
+  if (!traces) return;
+
+  const auditTag = $("#secretAuditTag");
+  if (traces.secret_audit_passed) {
+    auditTag.className = "status-tag tag-green";
+    auditTag.textContent = "🛡️ 密钥泄露审计 PASS (0 泄露)";
+  } else {
+    auditTag.className = "status-tag tag-rose";
+    auditTag.textContent = `⚠️ 密钥审计告警 (${traces.secret_audit_findings.length})`;
+  }
+
+  const kpis = [
+    { label: "采集会话", value: fmtNum(traces.sessions_count), cls: "cyan", foot: `成功完成 ${traces.status_counts?.completed || 0} 条` },
+    { label: "工具调用 / 报错", value: `${traces.total_tool_calls} / ${traces.total_tool_errors}`, cls: "", foot: `共 ${fmtNum(traces.total_events)} 条原子事件` },
+    { label: "敏感凭据自动脱敏", value: `${traces.total_redactions} 次`, cls: "amber", foot: "落盘前自动指纹化脱敏" },
+    { label: "采集总成本", value: fmtCost(traces.total_usage?.estimated_cost_usd), cls: "green", foot: `${fmtNum(traces.total_usage?.total_tokens)} tokens` },
+  ];
+  $("#m1Kpis").innerHTML = kpis
+    .map((k) => `
+      <div class="kpi-tile">
+        <div class="kpi-label">${esc(k.label)}</div>
+        <div class="kpi-num ${esc(k.cls)}">${esc(k.value)}</div>
+        <div class="kpi-foot">${esc(k.foot)}</div>
+      </div>
+    `)
+    .join("");
+
+  const catSel = $("#traceCategoryFilter");
+  const prevCat = catSel.value;
+  const cats = Object.keys(traces.category_counts || {}).sort();
+  catSel.innerHTML =
+    `<option value="">全部类别 (${traces.sessions_count})</option>` +
+    cats.map((c) => `<option value="${esc(c)}" ${c === prevCat ? "selected" : ""}>${esc(c)} (${traces.category_counts[c]})</option>`).join("");
+
+  renderTracesTable(traces.sessions || [], traces.version);
+  if (state.activeView === "traces") renderM1Chart(traces);
+}
+
+function renderM1Chart(traces) {
+  if (!traces) return;
+  const ch = getOrInitChart("chartM1Tasks");
+  if (!ch) return;
+  const sessions = traces.sessions || [];
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+    legend: { top: 0, textStyle: { color: "#cbd5e1", fontSize: 12 } },
+    grid: { left: 20, right: 16, top: 38, bottom: 16, containLabel: true },
+    xAxis: {
+      type: "category",
+      data: sessions.map((s) => s.task_id),
+      axisLabel: { color: "#cbd5e1", rotate: 38, fontSize: 11 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    yAxis: {
+      type: "value",
+      axisLabel: { color: "#94a3b8" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    series: [
+      { name: "工具调用", type: "bar", barMaxWidth: 14, itemStyle: { color: "rgba(56,189,248,0.65)", borderRadius: [3, 3, 0, 0] }, data: sessions.map((s) => s.tool_calls) },
+      { name: "工具报错", type: "bar", barMaxWidth: 14, itemStyle: { color: "#f43f5e", borderRadius: [3, 3, 0, 0] }, data: sessions.map((s) => s.tool_errors) },
+      { name: "自动脱敏", type: "bar", barMaxWidth: 14, itemStyle: { color: "#f59e0b", borderRadius: [3, 3, 0, 0] }, data: sessions.map((s) => s.redactions) },
+    ],
+  }, true);
+
+  ch.off("click");
+  ch.on("click", (params) => {
+    const target = sessions[params.dataIndex];
+    if (target) openTraceDrawer(target.session_id, traces.version);
+  });
+}
+
+function renderTracesTable(sessions, version) {
+  const q = ($("#traceSearchInput").value || "").trim().toLowerCase();
+  const cat = $("#traceCategoryFilter").value;
+  const filtered = sessions.filter((s) => {
+    if (cat && s.task_category !== cat) return false;
+    if (q && !`${s.task_id} ${s.task_category} ${s.task_title}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const tbody = $("#tracesTable tbody");
+  tbody.innerHTML = filtered
+    .map((s) => `
+      <tr>
+        <td class="mono" style="font-weight:600;color:#7dd3fc">${esc(s.task_id)}</td>
+        <td class="muted">${esc(s.task_category)}</td>
+        <td><span class="status-tag ${s.status === "completed" ? "tag-green" : "tag-rose"}">${esc(s.status)}</span></td>
+        <td class="num mono">${s.events_count} / ${s.tool_calls}</td>
+        <td class="num">${s.tool_errors > 0 ? `<span class="status-tag tag-rose">${s.tool_errors}</span>` : `<span class="muted">0</span>`}</td>
+        <td class="num">${s.redactions > 0 ? `<span class="status-tag tag-amber">${s.redactions}</span>` : `<span class="muted">0</span>`}</td>
+        <td class="num mono muted">${fmtCost(s.estimated_cost_usd)}</td>
+        <td class="num"><button type="button" class="btn-link" data-open-trace="${esc(s.session_id)}" data-ver="${esc(version)}">查看时间线</button></td>
+      </tr>
+    `)
+    .join("");
+
+  tbody.querySelectorAll("[data-open-trace]").forEach((btn) => {
+    btn.addEventListener("click", () => openTraceDrawer(btn.dataset.openTrace, btn.dataset.ver));
+  });
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 4: Run & Intervention Control
+ * -------------------------------------------------------------------------- */
+function renderControlView(data) {
+  // Populate M2 & Efficiency spec dropdowns
+  const allSpecs = [...(data.mining?.catalog_specs || []), ...(data.mining?.synthesized_specs || [])];
+  const m2Sel = $("#m2SpecSelect");
+  const effSel = $("#effSpecSelect");
+  const prevM2 = m2Sel.value;
+  const prevEff = effSel.value;
+  m2Sel.innerHTML =
+    `<option value="">-- 使用下方自然语言 Query --</option>` +
+    allSpecs.map((s) => `<option value="${esc(s.spec_id)}" ${s.spec_id === prevM2 ? "selected" : ""}>[${s.source}] ${esc(s.spec_id)}</option>`).join("");
+  effSel.innerHTML = allSpecs
+    .map((s) => `<option value="${esc(s.spec_id)}" ${s.spec_id === (prevEff || "error_guided_correction") ? "selected" : ""}>${esc(s.spec_id)}</option>`)
+    .join("");
+
+  // Custom task checklist
+  const grid = $("#customTaskGrid");
+  grid.innerHTML = (data.tasks || [])
+    .map((t) => `
+      <label class="task-chip">
+        <input type="checkbox" value="${esc(t.task_id)}" ${state.customTaskIds.has(t.task_id) ? "checked" : ""} />
+        <span class="mono">${esc(t.task_id)}</span>
+      </label>
+    `)
+    .join("");
+  grid.querySelectorAll('input[type="checkbox"]').forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.customTaskIds.add(cb.value);
+      else state.customTaskIds.delete(cb.value);
+      updatePresetBanner();
+    });
+  });
+  updatePresetBanner();
+
+  // Profiles selector in Workbench
+  const profiles = data.profiles || [];
+  const pSel = $("#profileLoadSelect");
+  const prevP = pSel.value;
+  pSel.innerHTML = profiles
+    .map((p) => `<option value="${esc(p.version)}" ${p.version === prevP ? "selected" : ""}>载入: ${esc(p.version)} (${esc(p.status)})</option>`)
+    .join("");
+  if (!$("#draftSystemPrompt").value.trim() && profiles.length) {
+    const base = profiles.find((p) => p.version === "v1_baseline") || profiles[0];
+    $("#draftSystemPrompt").value = base.system_prompt || "";
+  }
+}
+
+function updatePresetBanner() {
+  const banner = $("#presetCoverageBanner");
+  $("#customSelectedCount").textContent = `已选 ${state.customTaskIds.size} 个任务`;
+  if (state.runMode === "fast_demo") {
+    banner.textContent = "⚡ 快演子集 (6 题)：覆盖全三帧与 6 类预定义行为，成本降低 ~75%";
+  } else if (state.runMode === "full") {
+    banner.textContent = "📦 全量模式 (24 题)：运行全部沙箱任务获取完整统计分布";
+  } else {
+    banner.textContent = `🎛️ 自定义模式：当前已勾选 ${state.customTaskIds.size} 个任务`;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Slide-Over Drawers (Trace Timeline & Behavior Catalog)
+ * -------------------------------------------------------------------------- */
+function openDrawer(title, subtitle, html) {
+  $("#drawerTitle").textContent = title;
+  $("#drawerSubtitle").textContent = subtitle;
+  $("#drawerBody").innerHTML = html;
+  $("#drawerBackdrop").classList.remove("hidden");
+  $("#sideDrawer").classList.remove("hidden");
+}
+
+function closeDrawer() {
+  $("#drawerBackdrop").classList.add("hidden");
+  $("#sideDrawer").classList.add("hidden");
+}
+
+async function openTraceDrawer(sessionId, version) {
+  try {
+    const detail = await apiJson(`/api/traces/${encodeURIComponent(sessionId)}?version=${encodeURIComponent(version || state.activeVersion)}`);
+    const sum = detail.summary;
+    const eventsHtml = (detail.events || [])
+      .map((ev) => {
+        const isErr = ev.tool_result && !ev.tool_result.ok;
+        const srcTag = ev.input_source === "user_authored" ? "tag-cyan" : ev.input_source === "harness_injected" ? "tag-amber" : "tag-slate";
+        const parts = [];
+        if (ev.reasoning_content) {
+          parts.push(`<details><summary class="details-link">🧠 reasoning_content (${ev.reasoning_content.length} chars · M3 将剥离)</summary><pre class="code-block">${esc(ev.reasoning_content)}</pre></details>`);
+        }
+        if (ev.content && !(ev.role === "tool" && ev.tool_result)) {
+          parts.push(`<pre class="code-block">${esc(ev.content)}</pre>`);
+        }
+        (ev.tool_calls || []).forEach((tc) => {
+          parts.push(`<div class="mt-8"><span class="status-tag tag-cyan">CALL ${esc(tc.name)}</span><pre class="code-block">${esc(tc.raw_arguments)}</pre></div>`);
+        });
+        if (ev.tool_result) {
+          const tr = ev.tool_result;
+          const badge = tr.ok ? `<span class="status-tag tag-green">OK</span>` : `<span class="status-tag tag-rose">ERR exit=${esc(tr.exit_code)}</span>`;
+          parts.push(`<div class="mt-8">${badge} <span class="mono">${esc(tr.tool_name)}</span><pre class="code-block">${esc(tr.ok ? tr.output : (tr.error || tr.output))}</pre></div>`);
+        }
+        if (ev.redactions?.length) {
+          parts.push(`<div class="mt-8 inline-gap">${ev.redactions.map((r) => `<span class="status-tag tag-amber">🛡️ ${esc(r.secret_type)} → ${esc(r.placeholder)}</span>`).join("")}</div>`);
+        }
+        return `
+          <div class="timeline-card role-${esc(ev.role)} ${isErr ? "tool-err" : ""}">
+            <div class="timeline-top">
+              <div class="inline-gap">
+                <strong class="mono">#${String(ev.event_index).padStart(2, "0")}</strong>
+                <span class="status-tag tag-slate">${esc(ev.role)}</span>
+                <span class="status-tag ${srcTag}">${esc(ev.input_source)}</span>
+              </div>
+              <span class="muted mono">${ev.latency_ms ? `${ev.latency_ms}ms` : ""}</span>
+            </div>
+            ${parts.join("") || '<div class="muted">(empty)</div>'}
+          </div>
+        `;
+      })
+      .join("");
+
+    openDrawer(
+      `${sum.task_id} · 会话时间线`,
+      `${sum.session_id} · ${sum.events_count} 事件 · ${sum.redactions} 脱敏 · ${fmtCost(sum.estimated_cost_usd)}`,
+      eventsHtml
+    );
+  } catch (err) {
+    toast(`加载时间线失败: ${err.message}`, "err");
+  }
+}
+
+function openCatalogDrawer() {
+  const mining = state.overview?.mining;
+  if (!mining) return;
+  const allSpecs = [...(mining.catalog_specs || []), ...(mining.synthesized_specs || [])];
+  const html = allSpecs
+    .map((sp) => {
+      const fCls = sp.frame === "action" ? "tag-cyan" : sp.frame === "failure" ? "tag-amber" : "tag-slate";
+      const sCls = sp.source === "synthesized" ? "tag-green" : "tag-slate";
+      return `
+        <div class="spec-drawer-item">
+          <div class="action-row">
+            <strong class="mono" style="color:#7dd3fc">${esc(sp.spec_id)}</strong>
+            <div class="inline-gap">
+              <span class="status-tag ${fCls}">${esc(sp.frame)}</span>
+              <span class="status-tag ${sCls}">${esc(sp.source)}</span>
+            </div>
+          </div>
+          <div style="font-weight:600;margin-top:6px">${esc(sp.name)}</div>
+          <div class="muted mt-8">${esc(sp.description)}</div>
+          <details class="mt-8">
+            <summary class="details-link">查看 Anchor 代码与 Cut Contract</summary>
+            <div class="muted mt-8"><strong>Cut Contract:</strong> ${esc(sp.cut_contract)}</div>
+            <pre class="code-block">${esc(sp.anchor_code)}</pre>
+          </details>
+        </div>
+      `;
+    })
+    .join("");
+  openDrawer("行为规范目录 (6 内置 + 已合成)", `共 ${allSpecs.length} 条可执行规范`, html);
+}
+
+/* --------------------------------------------------------------------------
+ * SSE Live Stream
+ * -------------------------------------------------------------------------- */
+function renderInitialEvents(events) {
+  const box = $("#eventStreamBox");
+  if (box.dataset.initialized === "1") return;
+  box.dataset.initialized = "1";
+  box.innerHTML = "";
+  state.eventLogCount = 0;
+  if (!events.length) {
+    box.innerHTML = `<div class="muted">暂无实时事件。触发任意任务或运行终端 CLI 命令后，日志将在此实时滚动。</div>`;
+    return;
+  }
+  events.forEach((ev) => appendEventLine(ev, false));
+  box.scrollTop = box.scrollHeight;
+}
+
+function appendEventLine(ev, autoScroll = true) {
+  const box = $("#eventStreamBox");
+  if (state.eventLogCount === 0) box.innerHTML = "";
+  state.eventLogCount += 1;
+  $("#liveCostTicker").textContent = `实时事件：${state.eventLogCount} 条`;
+
+  const colorMap = {
+    m1_collect: "#38bdf8",
+    m2_mine: "#a78bfa",
+    m2_efficiency: "#f59e0b",
+    m5_improve: "#f472b6",
+    system: "#94a3b8",
+  };
+  const timeStr = (ev.timestamp || "").slice(11, 19) || "--:--:--";
+  const prog = ev.current != null && ev.total != null ? ` [${ev.current}/${ev.total}]` : "";
+  const div = document.createElement("div");
+  div.className = "ev-line";
+  div.innerHTML = `
+    <span class="ev-time">${esc(timeStr)}</span>
+    <span class="ev-stage" style="color:${colorMap[ev.stage] || "#94a3b8"}">[${esc(ev.stage)}]</span>
+    <span class="ev-msg">${esc(ev.message)}${esc(prog)}</span>
+  `;
+  box.appendChild(div);
+  if (autoScroll) box.scrollTop = box.scrollHeight;
+
+  const wrap = $("#liveProgressWrap");
+  const dot = $("#sseDot");
+  const chipTxt = $("#liveActivityText");
+  if (ev.event_type === "stage_start" || ev.event_type === "progress") {
+    wrap.classList.remove("hidden");
+    dot.className = "dot running";
+    chipTxt.textContent = `运行中 · ${ev.stage}`;
+    $("#liveProgressLabel").textContent = `[${ev.stage}] ${ev.message}`;
+    if (ev.total && ev.total > 0) {
+      const pct = Math.min(100, Math.round(((ev.current || 0) / ev.total) * 100));
+      $("#liveProgressCounter").textContent = `${ev.current || 0} / ${ev.total} (${pct}%)`;
+      $("#liveProgressFill").style.width = `${pct}%`;
+    } else {
+      $("#liveProgressCounter").textContent = "running...";
+      $("#liveProgressFill").style.width = "40%";
+    }
+  } else if (ev.event_type === "stage_complete" || ev.event_type === "stage_error") {
+    dot.className = "dot online";
+    chipTxt.textContent = "实时已连接";
+    $("#liveProgressLabel").textContent = `[${ev.stage}] ${ev.message}`;
+    $("#liveProgressFill").style.width = ev.event_type === "stage_complete" ? "100%" : "0%";
+    setTimeout(() => wrap.classList.add("hidden"), 2200);
+  }
+}
+
+function connectSSE() {
+  if (state.sse) state.sse.close();
+  const es = new EventSource("/api/events/stream");
+  state.sse = es;
+  es.addEventListener("connected", () => {
+    $("#sseDot").className = "dot online";
+    $("#liveActivityText").textContent = "实时已连接";
+  });
+  es.addEventListener("event", (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      appendEventLine(ev, true);
+      if (["stage_start", "stage_complete", "stage_error", "cycle_recorded"].includes(ev.event_type)) {
+        scheduleRefresh();
+      }
+    } catch (e) { console.error(e); }
+  });
+  es.addEventListener("cycle_recorded", (msg) => {
+    try {
+      const snap = JSON.parse(msg.data);
+      if (snap?.cycle_id) toast(`多圈演化图已自动追加 Cycle #${snap.cycle_id} (${snap.version})`);
+      scheduleRefresh();
+    } catch (e) { console.error(e); }
+  });
+  es.onerror = () => {
+    $("#sseDot").className = "dot offline";
+    $("#liveActivityText").textContent = "重连中...";
+  };
+}
+
+/* --------------------------------------------------------------------------
+ * Event Wiring
+ * -------------------------------------------------------------------------- */
+function readDraftPayload() {
+  const version = ($("#draftVersion").value || "").trim();
+  if (!version) throw new Error("请填写新版本名称");
+  return {
+    version,
+    parent_version: "v1_baseline",
+    role_name: $("#draftModel").value === "deepseek-reasoner" ? "source_agent_reasoner" : "source_agent",
+    model: $("#draftModel").value,
+    temperature: Number($("#draftTemperature").value),
+    system_prompt: $("#draftSystemPrompt").value,
+    guardrail_patches: $("#draftGuardrails").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    tool_guidance_patches: $("#draftToolGuidance").value.split("\n").map((s) => s.trim()).filter(Boolean),
+    changelog: $("#draftChangelog").value.trim(),
+    status: "draft",
+  };
+}
+
+function wireEvents() {
+  // Primary tabs
+  $$("#mainNavTabs .nav-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+  $("#liveActivityChip").addEventListener("click", () => switchView("control"));
+  $("#btnGoToControl").addEventListener("click", () => switchView("control"));
+
+  // Version switch
+  $("#versionSelect").addEventListener("change", (e) => {
+    state.activeVersion = e.target.value;
+    loadOverview(state.activeVersion).catch((err) => toast(err.message, "err"));
+  });
+
+  // Cycle chart toggle
+  $$("#cycleChartModeSwitch .pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$("#cycleChartModeSwitch .pill-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.cycleChartMode = btn.dataset.chart;
+      renderCycleChart(state.overview?.cycles || []);
+    });
+  });
+
+  // M2 efficiency report selector & catalog drawer
+  $("#efficiencyReportSelect").addEventListener("change", (e) => {
+    const found = (state.overview?.mining?.efficiency_reports || []).find((r) => r.file_name === e.target.value);
+    renderEfficiencyBlock(found?.report || null);
+  });
+  $("#btnOpenCatalogDrawer").addEventListener("click", openCatalogDrawer);
+
+  // M1 trace filters
+  $("#traceSearchInput").addEventListener("input", () => {
+    if (state.overview?.traces) renderTracesTable(state.overview.traces.sessions || [], state.overview.traces.version);
+  });
+  $("#traceCategoryFilter").addEventListener("change", () => {
+    if (state.overview?.traces) renderTracesTable(state.overview.traces.sessions || [], state.overview.traces.version);
+  });
+
+  // Run mode switcher
+  $$("#runModeSwitch .pill-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$("#runModeSwitch .pill-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.runMode = btn.dataset.mode;
+      $("#customTaskBar").classList.toggle("hidden", state.runMode !== "custom");
+      updatePresetBanner();
+    });
+  });
+  $("#btnSelectFastDemo").addEventListener("click", () => {
+    const fast = state.overview?.presets?.find((p) => p.run_mode === "fast_demo");
+    state.customTaskIds = new Set(fast?.task_ids || []);
+    renderControlView(state.overview);
+  });
+  $("#btnSelectAllTasks").addEventListener("click", () => {
+    state.customTaskIds = new Set((state.overview?.tasks || []).map((t) => t.task_id));
+    renderControlView(state.overview);
+  });
+  $("#btnClearTasks").addEventListener("click", () => {
+    state.customTaskIds.clear();
+    renderControlView(state.overview);
+  });
+
+  // Trigger sub-tabs
+  $$("#triggerTabs .pill-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$("#triggerTabs .pill-tab").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const t = btn.dataset.trigger;
+      $("#triggerPaneM1").classList.toggle("hidden", t !== "m1");
+      $("#triggerPaneM2").classList.toggle("hidden", t !== "m2");
+      $("#triggerPaneEff").classList.toggle("hidden", t !== "eff");
+    });
+  });
+
+  // Trigger API calls
+  $("#btnRunM1").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/jobs/run-agent", {
+        method: "POST",
+        body: JSON.stringify({
+          mode: state.runMode,
+          task_ids: state.runMode === "custom" ? Array.from(state.customTaskIds) : null,
+          version: ($("#m1VersionInput").value || "v1_fast_demo").trim(),
+          concurrency: Number($("#m1ConcurrencyInput").value || 3),
+          record_cycle: $("#m1RecordCycle").checked,
+        }),
+      });
+      toast(`已启动 M1 采集 (${res.job.total} 题)`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnRunM2").addEventListener("click", async () => {
+    try {
+      const specId = $("#m2SpecSelect").value || null;
+      const query = ($("#m2QueryInput").value || "").trim() || null;
+      const res = await apiJson("/api/jobs/mine", {
+        method: "POST",
+        body: JSON.stringify({
+          spec_id: specId,
+          query: specId ? null : query,
+          version: state.activeVersion,
+          skip_confirm: $("#m2SkipConfirm").checked,
+          max_confirm: Number($("#m2MaxConfirm").value || 8),
+        }),
+      });
+      toast(`已启动 M2 行为挖掘 (${res.job.job_id})`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnRunEff").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/jobs/efficiency", {
+        method: "POST",
+        body: JSON.stringify({
+          spec_id: $("#effSpecSelect").value,
+          version: state.activeVersion,
+          token_budget: Number($("#effBudgetInput").value || 20000),
+        }),
+      });
+      toast(`已启动 Figure 4a 效率对比 (${res.job.job_id})`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  // Profile load & save
+  $("#profileLoadSelect").addEventListener("change", (e) => {
+    const p = (state.overview?.profiles || []).find((x) => x.version === e.target.value);
+    if (!p) return;
+    $("#draftVersion").value = p.version === "v1_baseline" ? "v2_draft" : p.version;
+    $("#draftModel").value = p.model || "deepseek-chat";
+    $("#draftTemperature").value = p.temperature ?? 0.7;
+    $("#draftChangelog").value = p.changelog || "";
+    $("#draftSystemPrompt").value = p.system_prompt || "";
+    $("#draftGuardrails").value = (p.guardrail_patches || []).join("\n");
+    $("#draftToolGuidance").value = (p.tool_guidance_patches || []).join("\n");
+  });
+
+  $("#btnSaveDraft").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/agents/draft", { method: "POST", body: JSON.stringify(readDraftPayload()) });
+      toast(`已保存策略草案 ${res.profile.version}`);
+      scheduleRefresh();
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnRunDraftCycle").addEventListener("click", async () => {
+    try {
+      const draft = readDraftPayload();
+      await apiJson("/api/agents/draft", { method: "POST", body: JSON.stringify(draft) });
+      const res = await apiJson("/api/jobs/run-agent", {
+        method: "POST",
+        body: JSON.stringify({
+          mode: state.runMode,
+          task_ids: state.runMode === "custom" ? Array.from(state.customTaskIds) : null,
+          version: draft.version,
+          profile_version: draft.version,
+          concurrency: Number($("#m1ConcurrencyInput").value || 3),
+          record_cycle: true,
+          optimization_summary: draft.changelog || `Draft cycle (${draft.version})`,
+        }),
+      });
+      toast(`已保存 ${draft.version} 并启动下一圈采集 (${res.job.total} 题)`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnRecordCycleNow").addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/cycles/record", {
+        method: "POST",
+        body: JSON.stringify({
+          version: state.activeVersion,
+          run_mode: state.runMode,
+          optimization_summary: `Snapshot (${state.activeVersion})`,
+        }),
+      });
+      toast(`已追加 Cycle #${res.recorded.cycle_id}`);
+      scheduleRefresh();
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnClearLog").addEventListener("click", () => {
+    $("#eventStreamBox").innerHTML = "";
+    state.eventLogCount = 0;
+    $("#liveCostTicker").textContent = "实时事件：0 条";
+  });
+
+  $("#btnCloseDrawer").addEventListener("click", closeDrawer);
+  $("#drawerBackdrop").addEventListener("click", closeDrawer);
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+  window.addEventListener("resize", resizeVisibleCharts);
+}
+
+document.addEventListener("DOMContentLoaded", async () => {
+  wireEvents();
+  connectSSE();
+  try {
+    await loadOverview();
+  } catch (err) {
+    toast(`初始化失败: ${err.message}`, "err");
+  }
+});

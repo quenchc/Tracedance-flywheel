@@ -101,12 +101,32 @@ class AppConfig(BaseModel):
         return self.project_root / "configs" / "tasks"
 
     @property
+    def agents_dir(self) -> Path:
+        return self.project_root / "configs" / "agents"
+
+    @property
     def data_dir(self) -> Path:
         return self.project_root / "data"
 
     @property
     def traces_dir(self) -> Path:
         return self.data_dir / "traces"
+
+    @property
+    def mining_runs_dir(self) -> Path:
+        return self.data_dir / "mining_runs"
+
+    @property
+    def flywheel_dir(self) -> Path:
+        return self.data_dir / "flywheel"
+
+    @property
+    def events_jsonl_path(self) -> Path:
+        return self.flywheel_dir / "events.jsonl"
+
+    @property
+    def cycles_jsonl_path(self) -> Path:
+        return self.flywheel_dir / "cycles.jsonl"
 
     @property
     def specs_dir(self) -> Path:

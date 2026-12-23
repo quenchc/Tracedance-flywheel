@@ -1,0 +1,442 @@
+"""Artifact loader and metrics aggregator for the TraceDance Web Console (M2.5)."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any, Optional
+
+from tracedance_flywheel.agent.recorder import load_traces_dir
+from tracedance_flywheel.catalog.specs import get_catalog_specs, load_saved_specs
+from tracedance_flywheel.config import AppConfig
+from tracedance_flywheel.dashboard.telemetry import CycleStore
+from tracedance_flywheel.schema import (
+    CycleSnapshot,
+    EfficiencyComparisonReport,
+    MiningReport,
+    RunMode,
+    SessionTrace,
+    TokenUsage,
+)
+
+_RAW_SECRET_AUDIT_PATTERNS = [
+    ("openai_deepseek_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b")),
+    ("stripe_key", re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b")),
+    ("aws_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}\b")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+]
+
+
+def list_trace_versions(traces_dir: Path) -> list[str]:
+    """Return available trace version subdirectories (e.g. ['v1_baseline', ...])."""
+    if not traces_dir.is_dir():
+        return []
+    versions: list[str] = []
+    for child in sorted(traces_dir.iterdir()):
+        if child.is_dir() and any(child.glob("*.jsonl")):
+            versions.append(child.name)
+    return versions
+
+
+def audit_raw_secrets_in_dir(trace_dir: Path) -> list[dict[str, str]]:
+    """Scan JSONL files in `trace_dir` to confirm zero raw secret patterns leaked."""
+    findings: list[dict[str, str]] = []
+    if not trace_dir.is_dir():
+        return findings
+    for path in sorted(trace_dir.glob("*.jsonl")):
+        text = path.read_text(encoding="utf-8")
+        for pat_name, regex in _RAW_SECRET_AUDIT_PATTERNS:
+            if regex.search(text):
+                findings.append({"file": path.name, "pattern": pat_name})
+    return findings
+
+
+def _summarize_session(trace: SessionTrace) -> dict[str, Any]:
+    tool_calls = 0
+    tool_errors = 0
+    redactions = 0
+    reasoning_events = 0
+    user_authored = 0
+    harness_injected = 0
+    for ev in trace.events:
+        if ev.input_source == "user_authored":
+            user_authored += 1
+        elif ev.input_source == "harness_injected":
+            harness_injected += 1
+        if ev.reasoning_content:
+            reasoning_events += 1
+        redactions += len(ev.redactions)
+        tool_calls += len(ev.tool_calls)
+        if ev.tool_result is not None and not ev.tool_result.ok:
+            tool_errors += 1
+
+    return {
+        "session_id": trace.session_id,
+        "task_id": trace.task_id,
+        "task_category": trace.task_category,
+        "agent_version": trace.agent_version,
+        "model": trace.model,
+        "status": trace.status,
+        "started_at": trace.started_at,
+        "finished_at": trace.finished_at,
+        "events_count": len(trace.events),
+        "tool_calls": tool_calls,
+        "tool_errors": tool_errors,
+        "redactions": redactions,
+        "reasoning_events": reasoning_events,
+        "user_authored": user_authored,
+        "harness_injected": harness_injected,
+        "tokens": trace.total_usage.total_tokens,
+        "prompt_tokens": trace.total_usage.prompt_tokens,
+        "cache_hit_tokens": trace.total_usage.prompt_cache_hit_tokens,
+        "completion_tokens": trace.total_usage.completion_tokens,
+        "estimated_cost_usd": trace.total_usage.estimated_cost_usd,
+        "task_title": trace.metadata.get("task_title", ""),
+        "target_behaviors": trace.metadata.get("target_behaviors", []),
+    }
+
+
+def summarize_trace_corpus(
+    config: AppConfig,
+    version: str = "v1_baseline",
+) -> dict[str, Any]:
+    """Compute M1 trace corpus metrics and per-session chart/table payloads."""
+    trace_dir = config.traces_dir / version
+    traces = load_traces_dir(trace_dir)
+    status_counts: Counter[str] = Counter()
+    source_counts: Counter[str] = Counter()
+    tool_counts: Counter[str] = Counter()
+    tool_error_counts: Counter[str] = Counter()
+    category_counts: Counter[str] = Counter()
+    total_usage = TokenUsage()
+
+    session_rows: list[dict[str, Any]] = []
+    total_events = 0
+    total_tool_calls = 0
+    total_tool_errors = 0
+    total_redactions = 0
+
+    for tr in traces:
+        row = _summarize_session(tr)
+        session_rows.append(row)
+        status_counts[tr.status] += 1
+        category_counts[tr.task_category] += 1
+        total_usage = total_usage.add(tr.total_usage)
+        total_events += row["events_count"]
+        total_tool_calls += row["tool_calls"]
+        total_tool_errors += row["tool_errors"]
+        total_redactions += row["redactions"]
+        for ev in tr.events:
+            source_counts[ev.input_source] += 1
+            for tc in ev.tool_calls:
+                tool_counts[tc.name] += 1
+            if ev.tool_result is not None and not ev.tool_result.ok:
+                tool_error_counts[ev.tool_result.tool_name] += 1
+
+    audit_findings = audit_raw_secrets_in_dir(trace_dir)
+
+    return {
+        "version": version,
+        "trace_dir": str(trace_dir),
+        "sessions_count": len(traces),
+        "total_events": total_events,
+        "total_tool_calls": total_tool_calls,
+        "total_tool_errors": total_tool_errors,
+        "total_redactions": total_redactions,
+        "status_counts": dict(status_counts),
+        "input_source_counts": dict(source_counts),
+        "tool_counts": dict(tool_counts.most_common()),
+        "tool_error_counts": dict(tool_error_counts.most_common()),
+        "category_counts": dict(category_counts),
+        "total_usage": total_usage.model_dump(),
+        "secret_audit_passed": len(audit_findings) == 0,
+        "secret_audit_findings": audit_findings,
+        "sessions": session_rows,
+    }
+
+
+def get_trace_detail(
+    config: AppConfig,
+    session_id: str,
+    version: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Locate a SessionTrace by session_id and serialize its full timeline for the drawer."""
+    candidate_versions = (
+        [version] if version else list_trace_versions(config.traces_dir)
+    )
+    for ver in candidate_versions:
+        trace_dir = config.traces_dir / ver
+        direct = trace_dir / f"{session_id}.jsonl"
+        if direct.is_file():
+            traces = [SessionTrace.from_jsonl_text(direct.read_text(encoding="utf-8"))]
+        else:
+            traces = [
+                tr
+                for tr in load_traces_dir(trace_dir)
+                if tr.session_id == session_id or tr.task_id == session_id
+            ]
+        if traces:
+            tr = traces[0]
+            return {
+                "summary": _summarize_session(tr),
+                "system_prompt": tr.system_prompt,
+                "tools": [t.function.name for t in tr.tools],
+                "metadata": tr.metadata,
+                "events": [ev.model_dump() for ev in tr.events],
+            }
+    return None
+
+
+def load_mining_artifacts(config: AppConfig) -> dict[str, Any]:
+    """Load built-in + synthesized specs, M2 mining reports, and Figure 4a efficiency reports."""
+    catalog_specs = get_catalog_specs()
+    saved_specs = load_saved_specs(config.specs_dir)
+
+    mining_reports: list[dict[str, Any]] = []
+    efficiency_reports: list[dict[str, Any]] = []
+
+    if config.mining_runs_dir.is_dir():
+        for path in sorted(config.mining_runs_dir.glob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+
+            # Detect EfficiencyComparisonReport vs MiningReport
+            if "strategies" in raw and "token_budget" in raw:
+                try:
+                    eff = EfficiencyComparisonReport.model_validate(raw)
+                    efficiency_reports.append(
+                        {
+                            "file_name": path.name,
+                            "report": eff.model_dump(),
+                        }
+                    )
+                except Exception:
+                    continue
+            elif "mode" in raw and "query" in raw:
+                try:
+                    mr = MiningReport.model_validate(raw)
+                    positives = [c for c in mr.confirmed_events if c.confirmed]
+                    violated = [c for c in positives if c.source_violated is True]
+                    evaluated = len(mr.confirmed_events)
+                    mining_reports.append(
+                        {
+                            "file_name": path.name,
+                            "summary": {
+                                "query": mr.query,
+                                "mode": mr.mode,
+                                "composition": mr.composition,
+                                "spec_ids": mr.spec_ids,
+                                "sessions_scanned": mr.sessions_scanned,
+                                "candidate_hits_count": len(mr.candidate_hits),
+                                "evaluated_count": evaluated,
+                                "confirmed_count": len(positives),
+                                "confirmed_sessions": len({c.session_id for c in positives}),
+                                "source_violated_count": len(violated),
+                                "confirmation_rate": (
+                                    round(len(positives) / evaluated, 4)
+                                    if evaluated > 0
+                                    else 0.0
+                                ),
+                                "anchor_elapsed_ms": mr.anchor_elapsed_ms,
+                                "rejection_reason": mr.rejection_reason,
+                                "total_usage": mr.total_usage.model_dump(),
+                                "created_at": mr.created_at,
+                            },
+                            "report": mr.model_dump(),
+                        }
+                    )
+                except Exception:
+                    continue
+
+    return {
+        "catalog_specs": [s.model_dump() for s in catalog_specs],
+        "synthesized_specs": [s.model_dump() for s in saved_specs],
+        "mining_reports": mining_reports,
+        "efficiency_reports": efficiency_reports,
+    }
+
+
+def build_cycle_snapshot_from_artifacts(
+    config: AppConfig,
+    *,
+    cycle_id: int = 1,
+    version: str = "v1_baseline",
+    run_mode: RunMode = "full",
+    optimization_summary: str = "",
+) -> CycleSnapshot:
+    """Aggregate current M1/M2 (and future M3-M5) artifacts into a CycleSnapshot."""
+    trace_summary = summarize_trace_corpus(config, version=version)
+    mining = load_mining_artifacts(config)
+
+    sessions = trace_summary["sessions"]
+    task_ids = sorted({s["task_id"] for s in sessions})
+    model = sessions[0]["model"] if sessions else config.get_role("source_agent").model
+
+    # Confirmed events across mining reports + best Anchor-and-Confirm yield from efficiency runs
+    confirmed_events_total = sum(
+        r["summary"]["confirmed_count"] for r in mining["mining_reports"]
+    )
+    anchor_yield: Optional[float] = None
+    if mining["efficiency_reports"]:
+        latest_eff = mining["efficiency_reports"][-1]["report"]
+        for st in latest_eff.get("strategies", []):
+            if st.get("strategy") == "anchor_and_confirm":
+                anchor_yield = st.get("confirmed_per_10k_tokens")
+                break
+
+    total_usage = TokenUsage.model_validate(trace_summary["total_usage"])
+    for r in mining["mining_reports"]:
+        u = TokenUsage.model_validate(r["summary"]["total_usage"])
+        total_usage = total_usage.add(u)
+
+    catalog_count = len(mining["catalog_specs"])
+    synth_count = len(mining["synthesized_specs"])
+
+    summary_text = optimization_summary or (
+        "M1/M2 Baseline: 24-task corpus + 6 catalog specs + 1 synthesized Windows POSIX spec"
+        if cycle_id == 1 and version == "v1_baseline"
+        else f"Cycle #{cycle_id} ({version}, {run_mode})"
+    )
+
+    return CycleSnapshot(
+        cycle_id=cycle_id,
+        version=version,
+        run_mode=run_mode,
+        task_ids=task_ids,
+        model=model,
+        sessions_collected=trace_summary["sessions_count"],
+        total_events=trace_summary["total_events"],
+        total_tool_calls=trace_summary["total_tool_calls"],
+        total_tool_errors=trace_summary["total_tool_errors"],
+        total_redactions=trace_summary["total_redactions"],
+        specs_count=catalog_count + synth_count,
+        synthesized_specs_count=synth_count,
+        mining_runs_count=len(mining["mining_reports"]),
+        confirmed_events_count=confirmed_events_total,
+        anchor_yield_per_10k=anchor_yield,
+        gate_status="baseline" if cycle_id == 1 else "pending",
+        optimization_summary=summary_text,
+        total_usage=total_usage,
+        metadata={
+            "secret_audit_passed": trace_summary["secret_audit_passed"],
+            "efficiency_runs_count": len(mining["efficiency_reports"]),
+        },
+    )
+
+
+def ensure_initial_cycle(
+    config: AppConfig,
+    cycle_store: CycleStore,
+) -> list[CycleSnapshot]:
+    """Bootstrap Cycle 1 from existing `v1_baseline` artifacts if `cycles.jsonl` is empty."""
+    existing = cycle_store.list_cycles()
+    if existing:
+        return existing
+
+    versions = list_trace_versions(config.traces_dir)
+    if not versions:
+        return []
+
+    initial_ver = "v1_baseline" if "v1_baseline" in versions else versions[0]
+    snap = build_cycle_snapshot_from_artifacts(
+        config,
+        cycle_id=1,
+        version=initial_ver,
+        run_mode="full" if len(load_traces_dir(config.traces_dir / initial_ver)) >= 12 else "fast_demo",
+    )
+    cycle_store.append_cycle(snap)
+    return [snap]
+
+
+def compute_flywheel_stages(
+    config: AppConfig,
+    *,
+    active_stages: Optional[set[str]] = None,
+    version: str = "v1_baseline",
+) -> list[dict[str, Any]]:
+    """Compute live status for the 5-stage flywheel pipeline (M1 -> M5)."""
+    active = active_stages or set()
+    trace_summary = summarize_trace_corpus(config, version=version)
+    mining = load_mining_artifacts(config)
+
+    m1_status = (
+        "running"
+        if "m1_collect" in active
+        else ("completed" if trace_summary["sessions_count"] > 0 else "ready")
+    )
+    m2_status = (
+        "running"
+        if ("m2_mine" in active or "m2_efficiency" in active)
+        else (
+            "completed"
+            if (mining["mining_reports"] or mining["efficiency_reports"])
+            else "ready"
+        )
+    )
+
+    benchmarks_exist = config.benchmarks_dir.is_dir() and any(
+        p.name != ".gitkeep" for p in config.benchmarks_dir.iterdir()
+    )
+    evals_exist = config.eval_runs_dir.is_dir() and any(
+        p.name != ".gitkeep" for p in config.eval_runs_dir.iterdir()
+    )
+    exports_exist = config.training_exports_dir.is_dir() and any(
+        p.name != ".gitkeep" for p in config.training_exports_dir.iterdir()
+    )
+
+    return [
+        {
+            "id": "m1",
+            "stage_key": "m1_collect",
+            "title": "M1 轨迹采集",
+            "subtitle": "真实沙箱 Agent + 脱敏 Trace",
+            "status": m1_status,
+            "metric_label": f"{trace_summary['sessions_count']} 条会话 · {trace_summary['total_events']} 事件",
+        },
+        {
+            "id": "m2",
+            "stage_key": "m2_mine",
+            "title": "M2 行为挖掘",
+            "subtitle": "Anchor-and-Confirm + 锚点合成",
+            "status": m2_status,
+            "metric_label": (
+                f"{len(mining['catalog_specs'])}+{len(mining['synthesized_specs'])} 规范 · "
+                f"{len(mining['mining_reports'])} 挖掘 / {len(mining['efficiency_reports'])} 效率实验"
+            ),
+        },
+        {
+            "id": "m3",
+            "stage_key": "m3_build",
+            "title": "M3 决策点造榜",
+            "subtitle": "三帧截断 · 去思维链 Benchmark",
+            "status": "running" if "m3_build" in active else ("completed" if benchmarks_exist else "planned"),
+            "metric_label": "待 M3 接入" if not benchmarks_exist else "已生成 Benchmark",
+        },
+        {
+            "id": "m4",
+            "stage_key": "m4_eval",
+            "title": "M4 裁判团评测",
+            "subtitle": "防偏置打分 · 失败归因诊断",
+            "status": "running" if "m4_eval" in active else ("completed" if evals_exist else "planned"),
+            "metric_label": "待 M4 接入" if not evals_exist else "已完成评测",
+        },
+        {
+            "id": "m5",
+            "stage_key": "m5_gate",
+            "title": "M5 闭环进化",
+            "subtitle": "半自动护栏微调 · 门禁 & SFT/DPO",
+            "status": (
+                "running"
+                if ("m5_improve" in active or "m5_gate" in active)
+                else ("completed" if exports_exist else "planned")
+            ),
+            "metric_label": "待 M5 激活（已预留干预工作台）" if not exports_exist else "已完成闭环",
+        },
+    ]

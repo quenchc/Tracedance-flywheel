@@ -1,0 +1,707 @@
+"""FastAPI local Web Console server with SSE live stream and M1/M2/Multi-Cycle APIs."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from tracedance_flywheel.agent.runner import SYSTEM_PROMPT_V1_BASELINE, TaskRunner
+from tracedance_flywheel.agent.sandbox import load_task_specs
+from tracedance_flywheel.catalog.specs import load_spec_by_id
+from tracedance_flywheel.config import AppConfig, load_config
+from tracedance_flywheel.dashboard.data_loader import (
+    build_cycle_snapshot_from_artifacts,
+    compute_flywheel_stages,
+    ensure_initial_cycle,
+    get_trace_detail,
+    list_trace_versions,
+    load_mining_artifacts,
+    summarize_trace_corpus,
+)
+from tracedance_flywheel.dashboard.presets import (
+    ensure_baseline_profile,
+    get_presets,
+    list_agent_profiles,
+    load_agent_profile,
+    resolve_task_specs,
+    save_agent_profile,
+)
+from tracedance_flywheel.dashboard.telemetry import CycleStore, FlywheelEventBus
+from tracedance_flywheel.llm_client import DeepSeekClient
+from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
+from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
+from tracedance_flywheel.schema import (
+    AgentProfile,
+    RunMode,
+    SessionTrace,
+    SynthesisIterationRecord,
+    TokenUsage,
+    utc_now_iso,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class RunAgentJobRequest(BaseModel):
+    mode: RunMode = "fast_demo"
+    task_ids: Optional[list[str]] = None
+    version: str = "v1_demo"
+    profile_version: Optional[str] = None
+    role: str = "source_agent"
+    concurrency: int = Field(default=3, ge=1, le=8)
+    record_cycle: bool = True
+    optimization_summary: str = ""
+
+
+class MineJobRequest(BaseModel):
+    query: Optional[str] = None
+    spec_id: Optional[str] = None
+    version: str = "v1_baseline"
+    skip_confirm: bool = False
+    force_synthesize: bool = False
+    max_rounds: int = Field(default=5, ge=1, le=8)
+    max_confirm: Optional[int] = Field(default=12, ge=1, le=100)
+
+
+class EfficiencyJobRequest(BaseModel):
+    spec_id: str
+    version: str = "v1_baseline"
+    token_budget: int = Field(default=20000, ge=2000, le=200000)
+
+
+class RecordCycleRequest(BaseModel):
+    version: str = "v1_baseline"
+    run_mode: RunMode = "fast_demo"
+    optimization_summary: str = ""
+    cycle_id: Optional[int] = None
+
+
+class SaveAgentDraftRequest(BaseModel):
+    version: str
+    parent_version: Optional[str] = "v1_baseline"
+    role_name: str = "source_agent"
+    model: str = "deepseek-chat"
+    temperature: Optional[float] = 0.7
+    system_prompt: str = SYSTEM_PROMPT_V1_BASELINE
+    guardrail_patches: list[str] = Field(default_factory=list)
+    tool_guidance_patches: list[str] = Field(default_factory=list)
+    changelog: str = ""
+    status: str = "draft"
+
+
+class DashboardState:
+    """Shared server runtime holding config, telemetry bus, cycle ledger, and jobs."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self.event_bus = FlywheelEventBus(
+            events_path=config.events_jsonl_path,
+            cycles_path=config.cycles_jsonl_path,
+        )
+        self.cycle_store = CycleStore(config.cycles_jsonl_path)
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.active_stages: set[str] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._watcher_task: Optional[asyncio.Task[Any]] = None
+
+        ensure_baseline_profile(config.agents_dir)
+        ensure_initial_cycle(config, self.cycle_store)
+
+    def spawn_task(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+
+def _slugify(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "_", text.strip().lower()).strip("_")
+    return (slug[:36] or "run")
+
+
+def create_app(config: Optional[AppConfig] = None) -> FastAPI:
+    """Create the configured FastAPI application for the TraceDance Web Console."""
+    cfg = config or load_config()
+    state = DashboardState(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        state._watcher_task = asyncio.create_task(
+            state.event_bus.watch_external_updates(poll_interval=0.5)
+        )
+        try:
+            yield
+        finally:
+            if state._watcher_task is not None:
+                state._watcher_task.cancel()
+                try:
+                    await state._watcher_task
+                except asyncio.CancelledError:
+                    pass
+            for t in list(state._tasks):
+                t.cancel()
+
+    app = FastAPI(
+        title="TraceWheel · TraceDance Agent Data Flywheel Console",
+        version="0.2.5",
+        lifespan=lifespan,
+    )
+    app.state.dashboard = state
+
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    async def index() -> FileResponse:
+        index_html = STATIC_DIR / "index.html"
+        if not index_html.is_file():
+            raise HTTPException(status_code=404, detail="Dashboard UI assets not found")
+        return FileResponse(index_html)
+
+    @app.get("/api/overview")
+    async def api_overview(version: Optional[str] = None) -> dict[str, Any]:
+        versions = list_trace_versions(cfg.traces_dir)
+        active_version = version or (
+            "v1_baseline" if "v1_baseline" in versions else (versions[0] if versions else "v1_baseline")
+        )
+        all_tasks = load_task_specs(cfg.tasks_dir)
+        presets = [p.model_dump() for p in get_presets(all_tasks)]
+        cycles = [c.model_dump() for c in state.cycle_store.list_cycles()]
+        trace_summary = summarize_trace_corpus(cfg, version=active_version)
+        mining = load_mining_artifacts(cfg)
+        stages = compute_flywheel_stages(
+            cfg,
+            active_stages=state.active_stages,
+            version=active_version,
+        )
+        profiles = [p.model_dump() for p in list_agent_profiles(cfg.agents_dir)]
+        recent_events = [e.model_dump() for e in state.event_bus.read_recent(limit=80)]
+
+        return {
+            "active_version": active_version,
+            "versions": versions,
+            "stages": stages,
+            "active_stages": sorted(state.active_stages),
+            "cycles": cycles,
+            "presets": presets,
+            "tasks": [
+                {
+                    "task_id": t.task_id,
+                    "title": t.title,
+                    "category": t.category,
+                    "target_behaviors": t.target_behaviors,
+                    "max_turns": t.max_turns,
+                }
+                for t in all_tasks
+            ],
+            "traces": trace_summary,
+            "mining": mining,
+            "profiles": profiles,
+            "recent_events": recent_events,
+            "jobs": list(state.jobs.values())[-20:],
+        }
+
+    @app.get("/api/presets")
+    async def api_presets() -> dict[str, Any]:
+        all_tasks = load_task_specs(cfg.tasks_dir)
+        return {
+            "presets": [p.model_dump() for p in get_presets(all_tasks)],
+            "tasks": [
+                {
+                    "task_id": t.task_id,
+                    "title": t.title,
+                    "category": t.category,
+                    "target_behaviors": t.target_behaviors,
+                    "max_turns": t.max_turns,
+                }
+                for t in all_tasks
+            ],
+        }
+
+    @app.get("/api/cycles")
+    async def api_cycles() -> dict[str, Any]:
+        return {
+            "cycles": [c.model_dump() for c in state.cycle_store.list_cycles()],
+            "next_cycle_id": state.cycle_store.next_cycle_id(),
+        }
+
+    @app.post("/api/cycles/record")
+    async def api_record_cycle(req: RecordCycleRequest) -> dict[str, Any]:
+        cid = req.cycle_id or state.cycle_store.next_cycle_id()
+        snap = build_cycle_snapshot_from_artifacts(
+            cfg,
+            cycle_id=cid,
+            version=req.version,
+            run_mode=req.run_mode,
+            optimization_summary=req.optimization_summary,
+        )
+        state.cycle_store.append_cycle(snap, event_bus=state.event_bus)
+        return {
+            "recorded": snap.model_dump(),
+            "cycles": [c.model_dump() for c in state.cycle_store.list_cycles()],
+        }
+
+    @app.get("/api/traces")
+    async def api_traces(version: str = Query(default="v1_baseline")) -> dict[str, Any]:
+        return summarize_trace_corpus(cfg, version=version)
+
+    @app.get("/api/traces/{session_id}")
+    async def api_trace_detail(
+        session_id: str,
+        version: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        detail = get_trace_detail(cfg, session_id=session_id, version=version)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Trace not found: {session_id}")
+        return detail
+
+    @app.get("/api/mining/catalog")
+    async def api_mining_catalog() -> dict[str, Any]:
+        mining = load_mining_artifacts(cfg)
+        return {
+            "catalog_specs": mining["catalog_specs"],
+            "synthesized_specs": mining["synthesized_specs"],
+        }
+
+    @app.get("/api/mining/reports")
+    async def api_mining_reports() -> dict[str, Any]:
+        return load_mining_artifacts(cfg)
+
+    @app.get("/api/agents")
+    async def api_agents() -> dict[str, Any]:
+        return {
+            "profiles": [p.model_dump() for p in list_agent_profiles(cfg.agents_dir)]
+        }
+
+    @app.post("/api/agents/draft")
+    async def api_save_agent_draft(req: SaveAgentDraftRequest) -> dict[str, Any]:
+        status_val = req.status if req.status in ("active", "draft", "archived") else "draft"
+        profile = AgentProfile(
+            version=req.version.strip(),
+            parent_version=req.parent_version,
+            role_name=req.role_name,
+            model=req.model,
+            temperature=req.temperature,
+            system_prompt=req.system_prompt,
+            guardrail_patches=[p.strip() for p in req.guardrail_patches if p.strip()],
+            tool_guidance_patches=[p.strip() for p in req.tool_guidance_patches if p.strip()],
+            changelog=req.changelog.strip(),
+            status=status_val,  # type: ignore[arg-type]
+        )
+        try:
+            saved_path = save_agent_profile(cfg.agents_dir, profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        state.event_bus.emit(
+            stage="m5_improve",
+            event_type="log",
+            cycle_id=state.cycle_store.next_cycle_id(),
+            version=profile.version,
+            message=f"Saved AgentProfile draft `{profile.version}` ({len(profile.guardrail_patches)} guardrails, {len(profile.tool_guidance_patches)} tool patches)",
+            payload={"path": str(saved_path), "version": profile.version},
+        )
+        return {
+            "saved_path": str(saved_path),
+            "profile": profile.model_dump(),
+            "profiles": [p.model_dump() for p in list_agent_profiles(cfg.agents_dir)],
+        }
+
+    @app.get("/api/events")
+    async def api_events(limit: int = Query(default=120, ge=1, le=500)) -> dict[str, Any]:
+        return {
+            "events": [e.model_dump() for e in state.event_bus.read_recent(limit=limit)]
+        }
+
+    @app.get("/api/events/stream")
+    async def api_events_stream(request: Request) -> StreamingResponse:
+        queue = state.event_bus.subscribe()
+
+        async def _generator():
+            try:
+                hello = {"status": "connected", "timestamp": utc_now_iso()}
+                yield f"event: connected\ndata: {json.dumps(hello, ensure_ascii=False)}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev_name, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield f"event: {ev_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                state.event_bus.unsubscribe(queue)
+
+        return StreamingResponse(
+            _generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/api/jobs")
+    async def api_jobs() -> dict[str, Any]:
+        return {"jobs": list(state.jobs.values())[-30:]}
+
+    @app.post("/api/jobs/run-agent")
+    async def api_job_run_agent(req: RunAgentJobRequest) -> dict[str, Any]:
+        all_tasks = load_task_specs(cfg.tasks_dir)
+        try:
+            selected_specs = resolve_task_specs(
+                all_tasks,
+                mode=req.mode,
+                custom_task_ids=req.task_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Resolve optional AgentProfile for system_prompt/model/temperature
+        profile = load_agent_profile(cfg.agents_dir, req.profile_version or req.version)
+        role_cfg = cfg.get_role(profile.role_name if profile else req.role).model_copy()
+        if profile is not None:
+            role_cfg.model = profile.model
+            if profile.temperature is not None:
+                role_cfg.temperature = profile.temperature
+        system_prompt = (
+            profile.render_system_prompt() if profile is not None else SYSTEM_PROMPT_V1_BASELINE
+        )
+
+        try:
+            cfg.resolve_api_key(role_cfg, required=True)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = f"m1_{uuid.uuid4().hex[:8]}"
+        cycle_id = state.cycle_store.next_cycle_id() if req.record_cycle else max(1, len(state.cycle_store.list_cycles()))
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m1_collect",
+            "status": "running",
+            "version": req.version,
+            "mode": req.mode,
+            "total": len(selected_specs),
+            "completed": 0,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m1_collect")
+            state.event_bus.emit(
+                stage="m1_collect",
+                event_type="stage_start",
+                cycle_id=cycle_id,
+                version=req.version,
+                current=0,
+                total=len(selected_specs),
+                message=f"Starting M1 collection ({req.mode}, {len(selected_specs)} tasks, model={role_cfg.model})",
+                payload={"job_id": job_id, "task_ids": [s.task_id for s in selected_specs]},
+            )
+            completed_count = 0
+            agg_usage = TokenUsage()
+            try:
+                runner = TaskRunner(
+                    config=cfg,
+                    role_cfg=role_cfg,
+                    agent_version=req.version,
+                    system_prompt=system_prompt,
+                    concurrency=req.concurrency,
+                )
+
+                def _on_complete(_idx: int, total: int, spec: Any, trace: SessionTrace) -> None:
+                    nonlocal completed_count, agg_usage
+                    completed_count += 1
+                    agg_usage = agg_usage.add(trace.total_usage)
+                    job_rec["completed"] = completed_count
+                    redactions = sum(len(ev.redactions) for ev in trace.events)
+                    tool_errs = sum(
+                        1 for ev in trace.events if ev.tool_result is not None and not ev.tool_result.ok
+                    )
+                    state.event_bus.emit(
+                        stage="m1_collect",
+                        event_type="progress",
+                        cycle_id=cycle_id,
+                        version=req.version,
+                        current=completed_count,
+                        total=total,
+                        usage=trace.total_usage,
+                        message=(
+                            f"[{completed_count}/{total}] {spec.task_id} -> {trace.status} "
+                            f"(events={len(trace.events)}, errs={tool_errs}, redactions={redactions})"
+                        ),
+                        payload={
+                            "job_id": job_id,
+                            "task_id": spec.task_id,
+                            "session_id": trace.session_id,
+                            "status": trace.status,
+                        },
+                    )
+
+                await runner.run_batch(selected_specs, on_task_complete=_on_complete)
+
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m1_collect",
+                    event_type="stage_complete",
+                    cycle_id=cycle_id,
+                    version=req.version,
+                    current=len(selected_specs),
+                    total=len(selected_specs),
+                    usage=agg_usage,
+                    message=(
+                        f"M1 collection complete for `{req.version}`: {completed_count} sessions, "
+                        f"{agg_usage.total_tokens:,} tokens (${agg_usage.estimated_cost_usd:.4f})"
+                    ),
+                    payload={"job_id": job_id, "version": req.version},
+                )
+
+                if req.record_cycle:
+                    snap = build_cycle_snapshot_from_artifacts(
+                        cfg,
+                        cycle_id=state.cycle_store.next_cycle_id(),
+                        version=req.version,
+                        run_mode=req.mode,
+                        optimization_summary=req.optimization_summary
+                        or (profile.changelog if profile else f"UI {req.mode} run for {req.version}"),
+                    )
+                    state.cycle_store.append_cycle(snap, event_bus=state.event_bus)
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m1_collect",
+                    event_type="stage_error",
+                    cycle_id=cycle_id,
+                    version=req.version,
+                    message=f"M1 collection failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m1_collect")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/mine")
+    async def api_job_mine(req: MineJobRequest) -> dict[str, Any]:
+        if not req.query and not req.spec_id:
+            raise HTTPException(status_code=400, detail="Provide either `query` or `spec_id`.")
+
+        trace_dir = cfg.traces_dir / req.version
+        from tracedance_flywheel.agent.recorder import load_traces_dir
+
+        traces = load_traces_dir(trace_dir)
+        if not traces:
+            raise HTTPException(status_code=404, detail=f"No traces found for version `{req.version}`")
+
+        if not req.skip_confirm or req.query:
+            try:
+                cfg.resolve_api_key(required=True)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = f"m2_{uuid.uuid4().hex[:8]}"
+        current_cycle = max(1, len(state.cycle_store.list_cycles()))
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m2_mine",
+            "status": "running",
+            "version": req.version,
+            "query": req.query,
+            "spec_id": req.spec_id,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m2_mine")
+            label = req.query or f"spec:{req.spec_id}"
+            state.event_bus.emit(
+                stage="m2_mine",
+                event_type="stage_start",
+                cycle_id=current_cycle,
+                version=req.version,
+                message=f"Starting M2 mining on `{req.version}` ({len(traces)} sessions): {label}",
+                payload={"job_id": job_id, "query": req.query, "spec_id": req.spec_id},
+            )
+
+            def _on_round(rec: SynthesisIterationRecord) -> None:
+                state.event_bus.emit(
+                    stage="m2_mine",
+                    event_type="progress",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    current=rec.round_index,
+                    total=req.max_rounds,
+                    message=(
+                        f"Synthesis Round {rec.round_index}: spec={rec.spec_id or '-'} "
+                        f"hits={rec.total_candidate_hits} confirmed={rec.confirmed_hits}/{rec.sampled_hits} "
+                        f"({rec.confirmation_rate:.1%}) accepted={rec.accepted}"
+                    ),
+                    payload={"job_id": job_id, "round": rec.model_dump()},
+                )
+
+            try:
+                async with DeepSeekClient(cfg) as client:
+                    report = await run_mining_pipeline(
+                        client,
+                        traces=traces,
+                        query=req.query,
+                        spec_id=req.spec_id,
+                        specs_dir=cfg.specs_dir,
+                        force_synthesize=req.force_synthesize,
+                        max_rounds=req.max_rounds,
+                        max_confirm=req.max_confirm,
+                        skip_confirm=req.skip_confirm,
+                        on_synthesis_round=_on_round,
+                    )
+
+                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                slug = _slugify(req.spec_id or (report.spec_ids[0] if report.spec_ids else (req.query or "query")))
+                out_path = cfg.mining_runs_dir / f"ui_mine_{ts}_{slug}.json"
+                save_mining_report(report, out_path)
+
+                positives = sum(1 for c in report.confirmed_events if c.confirmed)
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                job_rec["report_file"] = out_path.name
+                state.event_bus.emit(
+                    stage="m2_mine",
+                    event_type="stage_complete",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    usage=report.total_usage,
+                    message=(
+                        f"M2 mining complete ({report.mode}): hits={len(report.candidate_hits)}, "
+                        f"confirmed={positives}/{len(report.confirmed_events)}, "
+                        f"anchor={report.anchor_elapsed_ms}ms, tokens={report.total_usage.total_tokens:,}"
+                    ),
+                    payload={"job_id": job_id, "report_file": out_path.name, "mode": report.mode},
+                )
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m2_mine",
+                    event_type="stage_error",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    message=f"M2 mining failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m2_mine")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/efficiency")
+    async def api_job_efficiency(req: EfficiencyJobRequest) -> dict[str, Any]:
+        from tracedance_flywheel.agent.recorder import load_traces_dir
+
+        traces = load_traces_dir(cfg.traces_dir / req.version)
+        if not traces:
+            raise HTTPException(status_code=404, detail=f"No traces found for version `{req.version}`")
+        try:
+            spec = load_spec_by_id(req.spec_id, specs_dir=cfg.specs_dir)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        try:
+            cfg.resolve_api_key(required=True)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = f"m2eff_{uuid.uuid4().hex[:8]}"
+        current_cycle = max(1, len(state.cycle_store.list_cycles()))
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m2_efficiency",
+            "status": "running",
+            "version": req.version,
+            "spec_id": req.spec_id,
+            "token_budget": req.token_budget,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m2_efficiency")
+            state.event_bus.emit(
+                stage="m2_efficiency",
+                event_type="stage_start",
+                cycle_id=current_cycle,
+                version=req.version,
+                message=(
+                    f"Starting Figure 4a efficiency benchmark for `{spec.spec_id}` "
+                    f"(budget={req.token_budget:,} tokens, {len(traces)} sessions)"
+                ),
+                payload={"job_id": job_id, "spec_id": spec.spec_id},
+            )
+            try:
+                async with DeepSeekClient(cfg) as client:
+                    comp = await run_efficiency_comparison(
+                        client,
+                        spec=spec,
+                        traces=traces,
+                        token_budget=req.token_budget,
+                    )
+                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                out_path = cfg.mining_runs_dir / f"ui_efficiency_{ts}_{_slugify(spec.spec_id)}.json"
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    json.dumps(comp.model_dump(), indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                job_rec["report_file"] = out_path.name
+                state.event_bus.emit(
+                    stage="m2_efficiency",
+                    event_type="stage_complete",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    message=f"Figure 4a efficiency experiment saved to {out_path.name}",
+                    payload={"job_id": job_id, "report_file": out_path.name},
+                )
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m2_efficiency",
+                    event_type="stage_error",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    message=f"Efficiency benchmark failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m2_efficiency")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    return app

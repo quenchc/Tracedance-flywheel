@@ -303,13 +303,14 @@ class TaskRunner:
         *,
         config: AppConfig,
         role_name: str = "source_agent",
+        role_cfg: Optional[RoleModelConfig] = None,
         agent_version: str = "v1_baseline",
         system_prompt: str = SYSTEM_PROMPT_V1_BASELINE,
         concurrency: Optional[int] = None,
         keep_sandbox: bool = False,
     ) -> None:
         self.config = config
-        self.role_cfg = config.get_role(role_name)
+        self.role_cfg = role_cfg or config.get_role(role_name)
         self.agent_version = agent_version
         self.system_prompt = system_prompt
         self.concurrency = concurrency or config.defaults.max_concurrency

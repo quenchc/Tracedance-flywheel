@@ -79,3 +79,16 @@ uv run tracedance mine --query "Find sessions where GPU temperature exceeded <TB
 # ④ 复现论文 Figure 4a：相同 Token 预算下的检索效率对比（Anchor-and-Confirm vs Keyword+Confirm vs Full LLM Scan）
 uv run tracedance eval-efficiency --spec failure_log_inspection --token-budget 25000
 ```
+
+### 6. 启动 M2.5 本地 Web 控制台（实时过程流 + 图表对比 + 多圈自动加点）
+
+```bash
+# 启动 FastAPI + SSE + ECharts 本地控制台（默认 http://127.0.0.1:8765）
+uv run tracedance ui
+
+# 如需仅启动不自动拉起浏览器，或指定端口：
+uv run tracedance ui --port 8765 --no-open
+
+# 支持在命令行一键运行快演子集（6 题覆盖全三帧与 6 类行为）并自动向多圈演化图追加 Cycle 点：
+uv run tracedance run-agent --preset fast_demo --version v1_fast_demo --record-cycle
+```

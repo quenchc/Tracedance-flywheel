@@ -24,6 +24,14 @@ from tracedance_flywheel.catalog.specs import (
     load_spec_by_id,
 )
 from tracedance_flywheel.config import load_config
+from tracedance_flywheel.dashboard.data_loader import (
+    build_cycle_snapshot_from_artifacts,
+)
+from tracedance_flywheel.dashboard.presets import (
+    load_agent_profile,
+    resolve_task_specs,
+)
+from tracedance_flywheel.dashboard.telemetry import CycleStore, FlywheelEventBus
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
@@ -80,6 +88,7 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
     cfg.resolve_api_key(role_cfg, required=True)
 
     all_specs = load_task_specs(cfg.tasks_dir)
+    run_mode = "full"
     if args.task_id:
         wanted = set(args.task_id)
         specs = [s for s in all_specs if s.task_id in wanted]
@@ -87,13 +96,19 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
         if missing:
             console.print(f"[red]Unknown task_id(s): {', '.join(sorted(missing))}[/red]")
             return 1
+        run_mode = "custom"
+    elif args.preset:
+        specs = resolve_task_specs(all_specs, mode=args.preset)
+        run_mode = args.preset
     elif args.category:
         specs = [s for s in all_specs if s.category == args.category]
+        run_mode = "custom"
     elif args.all:
         specs = all_specs
+        run_mode = "full"
     else:
         console.print(
-            "[yellow]Specify --all, --category <cat>, or --task-id <id>.[/yellow]"
+            "[yellow]Specify --all, --preset fast_demo|full, --category <cat>, or --task-id <id>.[/yellow]"
         )
         return 1
 
@@ -104,19 +119,48 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
         console.print("[yellow]No matching tasks found.[/yellow]")
         return 1
 
+    profile = load_agent_profile(cfg.agents_dir, args.version)
+    effective_role_cfg = role_cfg.model_copy()
+    if profile is not None:
+        effective_role_cfg.model = profile.model
+        if profile.temperature is not None:
+            effective_role_cfg.temperature = profile.temperature
+
     console.print(
         Panel.fit(
             f"[bold]Running {len(specs)} sandbox task(s)[/bold]\n"
-            f"Version: [cyan]{args.version}[/cyan] | Role: [magenta]{args.role}[/magenta] "
-            f"({role_cfg.model}) | Concurrency: {args.concurrency}",
+            f"Version: [cyan]{args.version}[/cyan] | Mode: [yellow]{run_mode}[/yellow] | "
+            f"Role: [magenta]{args.role}[/magenta] ({effective_role_cfg.model}) | Concurrency: {args.concurrency}",
             title="TraceDance M1 Agent Runner",
         )
     )
 
+    event_bus = FlywheelEventBus(cfg.events_jsonl_path, cfg.cycles_jsonl_path)
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    active_cycle_id = (
+        cycle_store.next_cycle_id()
+        if args.record_cycle
+        else max(1, len(cycle_store.list_cycles()))
+    )
+    event_bus.emit(
+        stage="m1_collect",
+        event_type="stage_start",
+        cycle_id=active_cycle_id,
+        version=args.version,
+        current=0,
+        total=len(specs),
+        message=f"[CLI] Starting M1 run ({run_mode}, {len(specs)} tasks, model={effective_role_cfg.model})",
+    )
+
     runner = TaskRunner(
         config=cfg,
-        role_name=args.role,
+        role_cfg=effective_role_cfg,
         agent_version=args.version,
+        system_prompt=(
+            profile.render_system_prompt()
+            if profile is not None
+            else TaskRunner.__init__.__kwdefaults__["system_prompt"]
+        ),
         concurrency=args.concurrency,
         keep_sandbox=args.keep_sandbox,
     )
@@ -132,6 +176,17 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
             f"tokens={trace.total_usage.total_tokens:6d} "
             f"cost=${trace.total_usage.estimated_cost_usd:.5f}"
         )
+        event_bus.emit(
+            stage="m1_collect",
+            event_type="progress",
+            cycle_id=active_cycle_id,
+            version=args.version,
+            current=done,
+            total=total,
+            usage=trace.total_usage,
+            message=f"[CLI] [{done}/{total}] {spec.task_id} -> {trace.status} (events={len(trace.events)}, redactions={redactions})",
+            payload={"task_id": spec.task_id, "session_id": trace.session_id},
+        )
 
     output_dir = Path(args.output_dir) if args.output_dir else None
     traces = asyncio.run(
@@ -143,6 +198,28 @@ def _cmd_run_agent(args: argparse.Namespace) -> int:
     total_usage = TokenUsage()
     for tr in traces:
         total_usage = total_usage.add(tr.total_usage)
+
+    event_bus.emit(
+        stage="m1_collect",
+        event_type="stage_complete",
+        cycle_id=active_cycle_id,
+        version=args.version,
+        current=len(traces),
+        total=len(specs),
+        usage=total_usage,
+        message=f"[CLI] Finished {len(traces)} session(s) for `{args.version}` ({total_usage.total_tokens:,} tok)",
+    )
+
+    if args.record_cycle and output_dir is None:
+        snap = build_cycle_snapshot_from_artifacts(
+            cfg,
+            cycle_id=cycle_store.next_cycle_id(),
+            version=args.version,
+            run_mode=run_mode,  # type: ignore[arg-type]
+            optimization_summary=f"CLI run-agent ({run_mode}) for {args.version}",
+        )
+        cycle_store.append_cycle(snap, event_bus=event_bus)
+        console.print(f"[bold cyan]Recorded Cycle #{snap.cycle_id}[/bold cyan] in {cfg.cycles_jsonl_path}")
 
     console.print()
     console.print(
@@ -357,6 +434,17 @@ def _cmd_mine(args: argparse.Namespace) -> int:
         )
     )
 
+    event_bus = FlywheelEventBus(cfg.events_jsonl_path, cfg.cycles_jsonl_path)
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    current_cycle = max(1, len(cycle_store.list_cycles()))
+    event_bus.emit(
+        stage="m2_mine",
+        event_type="stage_start",
+        cycle_id=current_cycle,
+        version=args.version,
+        message=f"[CLI] Starting M2 mining on `{args.version}`: {args.query or ('spec:' + args.spec)}",
+    )
+
     def _on_round(rec: SynthesisIterationRecord) -> None:
         badge = "[green]ACCEPTED[/green]" if rec.accepted else "[yellow]REVISE[/yellow]"
         console.print(
@@ -368,6 +456,19 @@ def _cmd_mine(args: argparse.Namespace) -> int:
         if not rec.accepted and rec.feedback_to_strong_model:
             first_line = rec.feedback_to_strong_model.splitlines()[0][:140]
             console.print(f"    [dim]feedback: {rich_escape(first_line)}[/dim]")
+        event_bus.emit(
+            stage="m2_mine",
+            event_type="progress",
+            cycle_id=current_cycle,
+            version=args.version,
+            current=rec.round_index,
+            total=args.max_rounds,
+            message=(
+                f"[CLI] Synthesis Round {rec.round_index}: spec={rec.spec_id or '-'} "
+                f"hits={rec.total_candidate_hits} confirmed={rec.confirmed_hits}/{rec.sampled_hits} "
+                f"({rec.confirmation_rate:.1%})"
+            ),
+        )
 
     async def _run() -> int:
         async with DeepSeekClient(cfg) as client:
@@ -399,6 +500,14 @@ def _cmd_mine(args: argparse.Namespace) -> int:
             if args.save_report:
                 out_p = save_mining_report(report, Path(args.save_report))
                 console.print(f"Saved report to: [underline]{out_p}[/underline]")
+            event_bus.emit(
+                stage="m2_mine",
+                event_type="stage_complete",
+                cycle_id=current_cycle,
+                version=args.version,
+                usage=report.total_usage,
+                message=f"[CLI] M2 query rejected: {report.rejection_reason or ''}",
+            )
             return 2
 
         if report.match_result is not None:
@@ -478,6 +587,18 @@ def _cmd_mine(args: argparse.Namespace) -> int:
         if args.save_report:
             out_p = save_mining_report(report, Path(args.save_report))
             console.print(f"Saved mining report to: [underline]{out_p}[/underline]")
+
+        event_bus.emit(
+            stage="m2_mine",
+            event_type="stage_complete",
+            cycle_id=current_cycle,
+            version=args.version,
+            usage=report.total_usage,
+            message=(
+                f"[CLI] M2 mining complete ({report.mode}): hits={len(report.candidate_hits)}, "
+                f"confirmed={len(positives)}/{evaluated}"
+            ),
+        )
         return 0
 
     return asyncio.run(_run())
@@ -501,6 +622,17 @@ def _cmd_eval_efficiency(args: argparse.Namespace) -> int:
         )
     )
 
+    event_bus = FlywheelEventBus(cfg.events_jsonl_path, cfg.cycles_jsonl_path)
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    current_cycle = max(1, len(cycle_store.list_cycles()))
+    event_bus.emit(
+        stage="m2_efficiency",
+        event_type="stage_start",
+        cycle_id=current_cycle,
+        version=args.version,
+        message=f"[CLI] Starting Figure 4a efficiency benchmark ({spec.spec_id}, budget={args.token_budget:,})",
+    )
+
     async def _run():
         async with DeepSeekClient(cfg) as client:
             return await run_efficiency_comparison(
@@ -511,6 +643,13 @@ def _cmd_eval_efficiency(args: argparse.Namespace) -> int:
             )
 
     comp = asyncio.run(_run())
+    event_bus.emit(
+        stage="m2_efficiency",
+        event_type="stage_complete",
+        cycle_id=current_cycle,
+        version=args.version,
+        message=f"[CLI] Figure 4a efficiency benchmark completed for {spec.spec_id}",
+    )
 
     table = Table(title=f"Retrieval Efficiency Comparison ({spec.spec_id}, budget={args.token_budget:,} tokens)")
     table.add_column("Strategy", style="cyan", no_wrap=True)
@@ -550,6 +689,33 @@ def _cmd_eval_efficiency(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from tracedance_flywheel.dashboard.server import create_app
+
+    cfg = load_config()
+    app = create_app(cfg)
+    url = f"http://{args.host}:{args.port}"
+    console.print(
+        Panel.fit(
+            f"[bold cyan]TraceWheel · TraceDance Web Console (M2.5)[/bold cyan]\n"
+            f"URL: [bold underline]{url}[/bold underline]\n"
+            f"Data Root: [dim]{cfg.data_dir}[/dim]\n"
+            f"Press Ctrl+C to stop.",
+            title="Local Flywheel Dashboard",
+        )
+    )
+    if not args.no_open:
+        import threading
+        import webbrowser
+
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)
+    return 0
+
+
 def _cmd_not_implemented(name: str, milestone: str) -> int:
     console.print(
         f"[yellow]Command `{name}` will be delivered in {milestone}.[/yellow]"
@@ -571,6 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
     # M1: run-agent
     p_run = sub.add_parser("run-agent", help="Run CodingAgent on sandbox tasks to collect traces")
     p_run.add_argument("--task-id", action="append", default=None, help="Run specific task ID (repeatable)")
+    p_run.add_argument("--preset", choices=["fast_demo", "full"], default=None, help="Task selection preset (fast_demo=6 tasks, full=24 tasks)")
     p_run.add_argument("--category", default=None, help="Run all tasks in a category")
     p_run.add_argument("--all", action="store_true", help="Run all tasks in configs/tasks/")
     p_run.add_argument("--limit", type=int, default=None, help="Limit number of tasks")
@@ -579,6 +746,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--concurrency", type=int, default=3, help="Concurrent sandbox tasks")
     p_run.add_argument("--output-dir", default=None, help="Custom trace output directory")
     p_run.add_argument("--keep-sandbox", action="store_true", help="Keep sandbox folders after completion")
+    p_run.add_argument("--record-cycle", action="store_true", help="Append a new CycleSnapshot to data/flywheel/cycles.jsonl on completion")
 
     # M1: inspect-traces
     p_insp = sub.add_parser("inspect-traces", help="Inspect collected JSONL traces and audit redaction")
@@ -612,6 +780,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_eff.add_argument("--token-budget", type=int, default=30000, help="Token budget per retrieval strategy")
     p_eff.add_argument("--save-report", default=None, help="Optional JSON path to save EfficiencyComparisonReport")
 
+    # M2.5: ui
+    p_ui = sub.add_parser("ui", help="[M2.5] Launch local FastAPI + SSE + ECharts Web Console")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open the system browser")
+    p_ui.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"], help="Uvicorn log level")
+
     # Forward placeholders for M3-M5
     sub.add_parser("build", help="[M3] Truncate decision points and build versioned benchmarks")
     sub.add_parser("eval", help="[M4] Run continuation evaluation with Judge Panel")
@@ -636,6 +811,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_mine(args)
     if args.command == "eval-efficiency":
         return _cmd_eval_efficiency(args)
+    if args.command == "ui":
+        return _cmd_ui(args)
     milestone_map = {
         "build": "Milestone 3 (M3)",
         "eval": "Milestone 4 (M4)",

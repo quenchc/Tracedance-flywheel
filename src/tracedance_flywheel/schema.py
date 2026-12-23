@@ -434,3 +434,122 @@ class InstanceVerdict(BaseModel):
     scores: list[JudgeScore] = Field(default_factory=list)
     mean_score: float = 0.0
     passed: bool = False
+
+
+# ---------------------------------------------------------------------------
+# M2.5+ Telemetry, Multi-Cycle Evolution Ledger, and Versioned Agent Profiles
+# ---------------------------------------------------------------------------
+
+FlywheelStage = Literal[
+    "m1_collect",
+    "m2_mine",
+    "m2_efficiency",
+    "m3_build",
+    "m4_eval",
+    "m5_improve",
+    "m5_gate",
+    "system",
+]
+FlywheelEventType = Literal[
+    "stage_start",
+    "progress",
+    "log",
+    "metric",
+    "stage_complete",
+    "stage_error",
+    "cycle_recorded",
+]
+RunMode = Literal["fast_demo", "full", "custom"]
+GateStatus = Literal["baseline", "pending", "pass", "fail"]
+
+
+class FlywheelEvent(BaseModel):
+    """Incremental telemetry event persisted to `data/flywheel/events.jsonl` and streamed over SSE."""
+
+    event_id: str
+    timestamp: str = Field(default_factory=utc_now_iso)
+    cycle_id: int = 1
+    version: str = "v1_baseline"
+    stage: FlywheelStage = "system"
+    event_type: FlywheelEventType = "log"
+    message: str = ""
+    current: Optional[int] = None
+    total: Optional[int] = None
+    usage: Optional[TokenUsage] = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class CycleSnapshot(BaseModel):
+    """One flywheel iteration snapshot appended to `data/flywheel/cycles.jsonl`.
+
+    Multi-cycle charts in the Web UI are driven directly by this ledger so every new
+    cycle automatically appends a new point along the X-axis.
+    """
+
+    cycle_id: int = Field(ge=1)
+    timestamp: str = Field(default_factory=utc_now_iso)
+    version: str = "v1_baseline"
+    run_mode: RunMode = "full"
+    task_ids: list[str] = Field(default_factory=list)
+    model: str = "deepseek-chat"
+
+    # M1 trace collection summary
+    sessions_collected: int = 0
+    total_events: int = 0
+    total_tool_calls: int = 0
+    total_tool_errors: int = 0
+    total_redactions: int = 0
+
+    # M2 mining & efficiency summary
+    specs_count: int = 0
+    synthesized_specs_count: int = 0
+    mining_runs_count: int = 0
+    confirmed_events_count: int = 0
+    anchor_yield_per_10k: Optional[float] = None
+
+    # M3-M5 benchmark, evaluation, regression gate, and training export summary
+    benchmark_instances_count: int = 0
+    cumulative_benchmark_instances: int = 0
+    overall_pass_rate: Optional[float] = None
+    frame_scores: dict[str, float] = Field(default_factory=dict)
+    spec_pass_rates: dict[str, float] = Field(default_factory=dict)
+    failure_attribution: dict[str, int] = Field(default_factory=dict)
+    gate_status: GateStatus = "baseline"
+    sft_samples_count: int = 0
+    dpo_pairs_count: int = 0
+    cumulative_sft_samples: int = 0
+    cumulative_dpo_pairs: int = 0
+    optimization_summary: str = ""
+
+    total_usage: TokenUsage = Field(default_factory=TokenUsage)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class AgentProfile(BaseModel):
+    """Versioned agent strategy profile persisted under `configs/agents/<version>.yaml`."""
+
+    version: str
+    parent_version: Optional[str] = None
+    role_name: str = "source_agent"
+    model: str = "deepseek-chat"
+    temperature: Optional[float] = 0.7
+    system_prompt: str
+    guardrail_patches: list[str] = Field(default_factory=list)
+    tool_guidance_patches: list[str] = Field(default_factory=list)
+    changelog: str = ""
+    status: Literal["active", "draft", "archived"] = "active"
+    created_at: str = Field(default_factory=utc_now_iso)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def render_system_prompt(self) -> str:
+        """Assemble the effective system prompt from base prompt + structured patches."""
+        sections = [self.system_prompt.strip()]
+        if self.guardrail_patches:
+            bullet_lines = "\n".join(f"- {p.strip()}" for p in self.guardrail_patches if p.strip())
+            if bullet_lines:
+                sections.append(f"Behavioral Guardrails:\n{bullet_lines}")
+        if self.tool_guidance_patches:
+            tool_lines = "\n".join(f"- {p.strip()}" for p in self.tool_guidance_patches if p.strip())
+            if tool_lines:
+                sections.append(f"Tool Usage Guidance:\n{tool_lines}")
+        return "\n\n".join(s for s in sections if s) + "\n"

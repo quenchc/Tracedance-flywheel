@@ -20,6 +20,8 @@ build/
 data/traces/*
 !data/traces/.gitkeep
 data/mining_runs/
+data/flywheel/*
+!data/flywheel/.gitkeep
 data/eval_runs/*
 !data/eval_runs/.gitkeep
 data/training_exports/*

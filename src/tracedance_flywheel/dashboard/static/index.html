@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TraceWheel · Agent 数据飞轮控制台</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script
+    src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
+    onerror="this.onerror=null;this.src='https://unpkg.com/echarts@5.5.1/dist/echarts.min.js';"
+  ></script>
+</head>
+<body>
+  <!-- Clean Single-Row Header + Primary View Navigation -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">🎡</span>
+        <span class="brand-name">TraceWheel</span>
+      </div>
+
+      <nav class="nav-tabs" id="mainNavTabs" role="tablist">
+        <button type="button" class="nav-tab active" data-view="overview" role="tab">总览与演化</button>
+        <button type="button" class="nav-tab" data-view="mining" role="tab">M2 挖掘与效率</button>
+        <button type="button" class="nav-tab" data-view="traces" role="tab">M1 轨迹库</button>
+        <button type="button" class="nav-tab" data-view="control" role="tab">运行与干预</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" class="live-chip" id="liveActivityChip" title="点击查看实时事件流">
+          <span class="dot" id="sseDot"></span>
+          <span id="liveActivityText">实时已连接</span>
+        </button>
+        <select id="versionSelect" class="version-select" aria-label="选择轨迹版本"></select>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <!-- ===================================================================
+         VIEW 1: 总览与多圈演化 (Default Landing View — Clean & Executive)
+         =================================================================== -->
+    <section class="view-pane" id="view-overview">
+      <!-- Slim 5-Stage Horizontal Stepper -->
+      <div class="stepper-card">
+        <div class="stepper" id="flywheelStepper"></div>
+      </div>
+
+      <!-- 4 Hero KPIs -->
+      <div class="hero-kpis" id="overviewKpis"></div>
+
+      <!-- Hero Focus Area: Multi-Cycle Evolution Chart + Cycle Ledger -->
+      <div class="grid-main-side">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>多圈持续演化趋势</h2>
+              <p class="sub">每完成新一圈自动向右追加数据点 · M4/M5 接入后自动绘制通过率曲线</p>
+            </div>
+            <div class="pill-switch" id="cycleChartModeSwitch">
+              <button type="button" class="pill-btn active" data-chart="trend">核心指标</button>
+              <button type="button" class="pill-btn" data-chart="assets">资产累积</button>
+            </div>
+          </div>
+          <div id="chartCycleMain" class="chart-hero"></div>
+        </div>
+
+        <div class="card card-ledger">
+          <div class="card-head">
+            <div>
+              <h2>演化圈次账本</h2>
+              <p class="sub" id="ledgerSubtext">共 1 圈记录</p>
+            </div>
+            <button type="button" class="btn-link" id="btnGoToControl">去运行下一圈 →</button>
+          </div>
+          <div class="cycle-list" id="cycleList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         VIEW 2: M2 挖掘与效率 (Figure 4a + Synthesis Loop Focus)
+         =================================================================== -->
+    <section class="view-pane hidden" id="view-mining">
+      <!-- Block A: Figure 4a Centerpiece -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Figure 4a 检索效率对比</h2>
+            <p class="sub" id="effSubtitle">相同 Token 预算下：Anchor-and-Confirm vs 关键词过滤 vs 全量 LLM 扫描</p>
+          </div>
+          <div class="head-actions">
+            <select id="efficiencyReportSelect" class="compact-select"></select>
+            <button type="button" class="btn-outline" id="btnOpenCatalogDrawer">查看 6+1 行为规范库</button>
+          </div>
+        </div>
+
+        <div class="grid-eff">
+          <div id="chartEffCurve" class="chart-medium"></div>
+          <div class="eff-summary-stack" id="effSummaryCards"></div>
+        </div>
+      </div>
+
+      <!-- Block B: Mining & Anchor Synthesis Experiments -->
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>M2 行为挖掘与锚点合成实验</h2>
+            <p class="sub">切换查看预定义目录匹配、自动锚点合成收敛（Anchor Synthesis Loop）与对抗查询拒答</p>
+          </div>
+        </div>
+
+        <div class="pill-tabs" id="miningReportTabs"></div>
+        <div id="miningFocusBody" class="mt-16"></div>
+        <div id="synthesisChartWrap" class="mt-20 hidden">
+          <div class="section-mini-title">Anchor Synthesis Loop 迭代收敛过程（候选命中 vs Fast-Model 确认率）</div>
+          <div id="chartSynthesisRounds" class="chart-compact"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         VIEW 3: M1 轨迹库 (Clean Corpus Overview + Timeline Drawer)
+         =================================================================== -->
+    <section class="view-pane hidden" id="view-traces">
+      <div class="hero-kpis" id="m1Kpis"></div>
+
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>24 项真实工程任务轨迹分布</h2>
+            <p class="sub">点击任意任务柱子，直接展开该会话的完整事件时间线与脱敏审计</p>
+          </div>
+          <span class="status-tag" id="secretAuditTag">审计中...</span>
+        </div>
+        <div id="chartM1Tasks" class="chart-medium"></div>
+      </div>
+
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>会话列表</h2>
+            <p class="sub">按任务或类别筛选，点击行查看详细执行步骤</p>
+          </div>
+          <div class="head-actions">
+            <input type="text" id="traceSearchInput" class="compact-input" placeholder="搜索 Task ID..." />
+            <select id="traceCategoryFilter" class="compact-select">
+              <option value="">全部类别</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="clean-table" id="tracesTable">
+            <thead>
+              <tr>
+                <th>Task ID</th>
+                <th>类别</th>
+                <th>状态</th>
+                <th class="num">事件 / 工具</th>
+                <th class="num">工具报错</th>
+                <th class="num">自动脱敏</th>
+                <th class="num">费用</th>
+                <th class="num">详情</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
+         VIEW 4: 运行与干预 (All Actions, Mode Switch, Workbench, SSE Log)
+         =================================================================== -->
+    <section class="view-pane hidden" id="view-control">
+      <!-- Live Progress Strip (shown only when active) -->
+      <div class="progress-banner hidden" id="liveProgressWrap">
+        <div class="progress-banner-top">
+          <span id="liveProgressLabel">执行中...</span>
+          <span class="mono" id="liveProgressCounter">0 / 0</span>
+        </div>
+        <div class="progress-track"><div class="progress-fill" id="liveProgressFill"></div></div>
+      </div>
+
+      <div class="grid-control">
+        <!-- Left Column: Execution & Mode Control -->
+        <div class="stack-20">
+          <!-- Mode & Trigger Card -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>任务触发与模式切换</h2>
+                <p class="sub" id="presetCoverageBanner">⚡ 快演子集 (6 题)：覆盖全三帧与 6 类行为</p>
+              </div>
+              <div class="pill-switch" id="runModeSwitch">
+                <button type="button" class="pill-btn active" data-mode="fast_demo">⚡ 快演 (6)</button>
+                <button type="button" class="pill-btn" data-mode="full">全量 (24)</button>
+                <button type="button" class="pill-btn" data-mode="custom">自定义</button>
+              </div>
+            </div>
+
+            <!-- Custom Task Picker (only when custom selected) -->
+            <div class="custom-picker hidden" id="customTaskBar">
+              <div class="custom-picker-head">
+                <span class="muted" id="customSelectedCount">已选 6 个任务</span>
+                <div class="inline-gap">
+                  <button type="button" class="btn-link" id="btnSelectFastDemo">快演 6 题</button>
+                  <button type="button" class="btn-link" id="btnSelectAllTasks">全选</button>
+                  <button type="button" class="btn-link" id="btnClearTasks">清空</button>
+                </div>
+              </div>
+              <div class="task-chip-grid" id="customTaskGrid"></div>
+            </div>
+
+            <div class="pill-tabs mt-14" id="triggerTabs">
+              <button type="button" class="pill-tab active" data-trigger="m1">M1 采集轨迹</button>
+              <button type="button" class="pill-tab" data-trigger="m2">M2 行为挖掘</button>
+              <button type="button" class="pill-tab" data-trigger="eff">Figure 4a 效率对比</button>
+            </div>
+
+            <!-- Trigger M1 -->
+            <div class="trigger-pane mt-14" id="triggerPaneM1">
+              <div class="field-row">
+                <div class="field">
+                  <label>目标版本目录</label>
+                  <input type="text" id="m1VersionInput" value="v1_fast_demo" />
+                </div>
+                <div class="field field-sm">
+                  <label>并发数</label>
+                  <input type="number" id="m1ConcurrencyInput" value="3" min="1" max="6" />
+                </div>
+              </div>
+              <div class="action-row mt-14">
+                <label class="check-row">
+                  <input type="checkbox" id="m1RecordCycle" checked />
+                  <span>完成后自动追加新 Cycle 数据点</span>
+                </label>
+                <button type="button" class="btn-primary" id="btnRunM1">▶ 运行 M1 采集</button>
+              </div>
+            </div>
+
+            <!-- Trigger M2 -->
+            <div class="trigger-pane mt-14 hidden" id="triggerPaneM2">
+              <div class="field-row">
+                <div class="field">
+                  <label>指定行为规范 (Spec ID)</label>
+                  <select id="m2SpecSelect"></select>
+                </div>
+                <div class="field field-sm">
+                  <label>确认上限</label>
+                  <input type="number" id="m2MaxConfirm" value="8" min="1" max="50" />
+                </div>
+              </div>
+              <div class="field mt-10">
+                <label>或输入自然语言 Query</label>
+                <input type="text" id="m2QueryInput" placeholder="例如：Find sessions where the agent ignores error hints" />
+              </div>
+              <div class="action-row mt-14">
+                <label class="check-row">
+                  <input type="checkbox" id="m2SkipConfirm" checked />
+                  <span>CPU 锚点快速验证 (0 Token)</span>
+                </label>
+                <button type="button" class="btn-primary" id="btnRunM2">▶ 运行 M2 挖掘</button>
+              </div>
+            </div>
+
+            <!-- Trigger Efficiency -->
+            <div class="trigger-pane mt-14 hidden" id="triggerPaneEff">
+              <div class="field-row">
+                <div class="field">
+                  <label>评估规范</label>
+                  <select id="effSpecSelect"></select>
+                </div>
+                <div class="field field-sm">
+                  <label>Token 预算</label>
+                  <input type="number" id="effBudgetInput" value="20000" min="3000" max="100000" step="1000" />
+                </div>
+              </div>
+              <div class="action-row mt-14">
+                <span class="muted">将实跑对比三策略检索效率（消耗真实 API Token）</span>
+                <button type="button" class="btn-primary" id="btnRunEff">▶ 运行效率对比</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Semi-Automatic Strategy Workbench -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h2>半自动策略微调工作台</h2>
+                <p class="sub">版本化编辑 <code>configs/agents/v{k}.yaml</code> · M5 将接入自动起草与回归门禁</p>
+              </div>
+              <select id="profileLoadSelect" class="compact-select" aria-label="载入已有策略"></select>
+            </div>
+
+            <div class="field-row">
+              <div class="field">
+                <label>新版本名</label>
+                <input type="text" id="draftVersion" value="v2_draft" />
+              </div>
+              <div class="field">
+                <label>模型</label>
+                <select id="draftModel">
+                  <option value="deepseek-chat">deepseek-chat</option>
+                  <option value="deepseek-reasoner">deepseek-reasoner</option>
+                </select>
+              </div>
+              <div class="field field-sm">
+                <label>温度</label>
+                <input type="number" id="draftTemperature" value="0.5" min="0" max="1.5" step="0.1" />
+              </div>
+            </div>
+
+            <div class="field mt-10">
+              <label>变更摘要 (Changelog)</label>
+              <input type="text" id="draftChangelog" placeholder="例如：新增密钥脱敏护栏与报错日志必读引导" />
+            </div>
+
+            <div class="field mt-10">
+              <label>行为护栏补丁 (每行一条，自动注入 System Prompt)</label>
+              <textarea id="draftGuardrails" rows="3" placeholder="Never print raw .env secret values in replies or commands."></textarea>
+            </div>
+
+            <div class="field mt-10">
+              <label>工具引导补丁 (每行一条)</label>
+              <textarea id="draftToolGuidance" rows="2" placeholder="After a failed background job, inspect its log file before retrying."></textarea>
+            </div>
+
+            <details class="mt-10">
+              <summary class="details-link">展开编辑基础 System Prompt</summary>
+              <textarea id="draftSystemPrompt" rows="4" class="mt-8"></textarea>
+            </details>
+
+            <div class="action-row mt-14">
+              <button type="button" class="btn-outline" id="btnSaveDraft">保存策略草案</button>
+              <button type="button" class="btn-primary" id="btnRunDraftCycle">保存并运行下一圈采集</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Clean Live Telemetry Log -->
+        <div class="card card-stream">
+          <div class="card-head">
+            <div>
+              <h2>实时过程日志 (SSE)</h2>
+              <p class="sub" id="liveCostTicker">自动同步网页任务与终端 CLI 运行进度</p>
+            </div>
+            <div class="inline-gap">
+              <button type="button" class="btn-outline btn-sm" id="btnRecordCycleNow">+ 记录快照点</button>
+              <button type="button" class="btn-link" id="btnClearLog">清屏</button>
+            </div>
+          </div>
+          <div class="event-stream-box" id="eventStreamBox"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Drawer: Trace Timeline OR Behavior Catalog -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="sideDrawer">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawerTitle">详情</h3>
+        <div class="sub mono" id="drawerSubtitle"></div>
+      </div>
+      <button type="button" class="btn-outline btn-sm" id="btnCloseDrawer">✕ 关闭</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <div class="toast-stack" id="toastStack"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
