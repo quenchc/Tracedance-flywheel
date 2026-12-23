@@ -12,7 +12,7 @@
 它直接消费真实运行日志，用 **CPU 锚点 + LLM 确认** 低成本捞出高危决策点，在翻车前一刻精准截断生成**免环境回放的行为基准（Decision-Point Benchmark）**，通过裁判打分暴露隐藏短板，最终驱动 Agent 定向升级、导出 SFT/DPO 偏好数据并守住回归门禁。
 
 **让 Agent 犯过的每一个错，都成为下一次进化的燃料。**
-生产级工程实现的 **Mini-TraceDance Agent 数据飞轮系统**，复现论文 *TraceDance: An Automated System for Building Agent Behavior Benchmarks from Real-World Agent Deployment Traces*（arXiv:2609.33295v2）的核心机制与端到端闭环。
+
 
 ## 飞轮闭环架构
 
