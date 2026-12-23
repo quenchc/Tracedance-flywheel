@@ -7,6 +7,7 @@ const state = {
   runMode: "fast_demo",
   cycleChartMode: "trend",
   selectedMiningFile: null,
+  selectedBenchmarkId: null,
   customTaskIds: new Set(),
   eventLogCount: 0,
   charts: {},
@@ -92,6 +93,7 @@ function switchView(viewName) {
     if (viewName === "overview") renderCycleChart(state.overview.cycles || []);
     if (viewName === "mining") renderMiningView(state.overview.mining);
     if (viewName === "traces") renderM1Chart(state.overview.traces);
+    if (viewName === "benchmarks") renderBenchmarksView(state.overview.benchmarks);
     resizeVisibleCharts();
   });
 }
@@ -115,6 +117,7 @@ async function loadOverview(version = null) {
   renderOverviewView(data);
   renderMiningView(data.mining);
   renderTracesView(data.traces);
+  renderBenchmarksView(data.benchmarks);
   renderControlView(data);
   renderInitialEvents(data.recent_events || []);
 }
@@ -164,7 +167,8 @@ function renderOverviewView(data) {
     ? `${(anchorSt.confirmed_per_10k_tokens / kwSt.confirmed_per_10k_tokens).toFixed(1)}× vs 关键词`
     : "CPU 0-Token 粗筛";
 
-  const passVal = latest?.overall_pass_rate != null ? fmtPct(latest.overall_pass_rate) : "待 M4 评测";
+  const bm = data.benchmarks || {};
+  const passVal = latest?.overall_pass_rate != null ? fmtPct(latest.overall_pass_rate) : (bm.total_instances ? `${bm.total_instances} 考题就绪` : "待 M4 评测");
   const kpis = [
     {
       label: "当前演进圈次",
@@ -185,10 +189,12 @@ function renderOverviewView(data) {
       foot: anchorSt ? `精确率 ${fmtPct(anchorSt.precision)} · ${speedup}` : "已就绪",
     },
     {
-      label: "综合通过率 (M4+)",
+      label: latest?.overall_pass_rate != null ? "综合通过率 (M4+)" : "决策点题库 (M3)",
       value: passVal,
-      cls: latest?.overall_pass_rate != null ? "green" : "",
-      foot: latest?.overall_pass_rate != null ? `门禁状态：${latest.gate_status}` : "M4 接入后自动更新并绘制曲线",
+      cls: latest?.overall_pass_rate != null ? "green" : (bm.total_instances ? "cyan" : ""),
+      foot: latest?.overall_pass_rate != null
+        ? `门禁状态：${latest.gate_status}`
+        : (bm.benchmarks_count ? `${bm.benchmarks_count} 个基准 · M4 待评测` : "可前往 M3 构造决策点考题"),
     },
   ];
   $("#overviewKpis").innerHTML = kpis
@@ -738,21 +744,327 @@ function renderTracesTable(sessions, version) {
 }
 
 /* --------------------------------------------------------------------------
+ * VIEW 3.5: M3 Versioned Benchmarks & Decision-Point Review
+ * -------------------------------------------------------------------------- */
+function renderBenchmarksView(benchmarks) {
+  if (!benchmarks) return;
+
+  const suites = benchmarks.suites || [];
+  const fInst = benchmarks.frame_instances || {};
+  const frameStr = `A:${fInst.action || 0} · F:${fInst.failure || 0} · C:${fInst.claim || 0}`;
+  const kpis = [
+    {
+      label: "版本化 Benchmark 套件",
+      value: `${benchmarks.benchmarks_count || 0} 个`,
+      cls: "cyan",
+      foot: `含 ${benchmarks.synthesized_benchmarks_count || 0} 个 M2 合成自定义规范基准`,
+    },
+    {
+      label: "有效决策点考题",
+      value: `${benchmarks.total_instances || 0} 道`,
+      cls: "green",
+      foot: `源模型违规 ${benchmarks.total_violated || 0} · 合规 ${benchmarks.total_compliant || 0}`,
+    },
+    {
+      label: "三帧覆盖 (Action/Failure/Claim)",
+      value: frameStr,
+      cls: "amber",
+      foot: `免环境回放决策点续写考题`,
+    },
+    {
+      label: "隔离与过滤审计",
+      value: `0 泄露`,
+      cls: "green",
+      foot: `过滤框架强制 ${benchmarks.total_harness_filtered || 0} 条 · 剥离思维链 ${benchmarks.total_reasoning_stripped || 0} 轮`,
+    },
+  ];
+  $("#m3Kpis").innerHTML = kpis
+    .map((k) => `
+      <div class="kpi-tile">
+        <div class="kpi-label">${esc(k.label)}</div>
+        <div class="kpi-num ${esc(k.cls)}">${esc(k.value)}</div>
+        <div class="kpi-foot">${esc(k.foot)}</div>
+      </div>
+    `)
+    .join("");
+
+  if (!state.selectedBenchmarkId || !suites.some((s) => s.benchmark_id === state.selectedBenchmarkId)) {
+    state.selectedBenchmarkId = suites[0]?.benchmark_id || null;
+  }
+
+  const tabsEl = $("#benchmarkTabs");
+  if (!suites.length) {
+    tabsEl.innerHTML = "";
+    $("#btnOpenBenchmarkHtml").classList.add("hidden");
+    $("#benchmarkFocusBody").innerHTML = `<div class="muted">尚未构造 M3 Benchmark。请前往「运行与干预 → M3 决策点造榜」或运行 <code>uv run tracedance build</code>。</div>`;
+  } else {
+    tabsEl.innerHTML = suites
+      .map((s) => {
+        const m = s.manifest;
+        const badge = m.spec_source === "synthesized" ? "★ " : "";
+        return `
+          <button type="button" class="pill-tab ${s.benchmark_id === state.selectedBenchmarkId ? "active" : ""}" data-bm="${esc(s.benchmark_id)}">
+            ${badge}${esc(m.spec_id)} (${m.frame} · ${m.instance_count})
+          </button>
+        `;
+      })
+      .join("");
+    tabsEl.querySelectorAll(".pill-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedBenchmarkId = btn.dataset.bm;
+        renderBenchmarksView(state.overview.benchmarks);
+      });
+    });
+
+    const active = suites.find((s) => s.benchmark_id === state.selectedBenchmarkId) || suites[0];
+    renderBenchmarkFocus(active);
+  }
+
+  if (state.activeView === "benchmarks") {
+    renderM3Chart(suites);
+  }
+}
+
+function renderM3Chart(suites) {
+  const ch = getOrInitChart("chartM3Benchmarks");
+  if (!ch) return;
+  if (!suites.length) {
+    ch.clear();
+    return;
+  }
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+    legend: { top: 0, textStyle: { color: "#cbd5e1", fontSize: 12 } },
+    grid: { left: 24, right: 20, top: 38, bottom: 16, containLabel: true },
+    xAxis: {
+      type: "category",
+      data: suites.map((s) => `${s.manifest.spec_id}\n[${s.manifest.frame}]`),
+      axisLabel: { color: "#cbd5e1", fontSize: 11.5 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    yAxis: {
+      type: "value",
+      name: "考题数",
+      nameTextStyle: { color: "#94a3b8" },
+      axisLabel: { color: "#94a3b8" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    series: [
+      {
+        name: "源模型违规 (Violated)",
+        type: "bar",
+        stack: "inst",
+        barMaxWidth: 36,
+        itemStyle: { color: "#f43f5e", borderRadius: [0, 0, 0, 0] },
+        data: suites.map((s) => s.manifest.source_violated_count),
+      },
+      {
+        name: "源模型合规 (Compliant)",
+        type: "bar",
+        stack: "inst",
+        barMaxWidth: 36,
+        itemStyle: { color: "#10b981", borderRadius: [0, 0, 0, 0] },
+        data: suites.map((s) => s.manifest.source_compliant_count),
+      },
+      {
+        name: "未标注 (Unlabelled)",
+        type: "bar",
+        stack: "inst",
+        barMaxWidth: 36,
+        itemStyle: { color: "#64748b", borderRadius: [4, 4, 0, 0] },
+        data: suites.map((s) => s.manifest.source_unknown_count),
+      },
+      {
+        name: "已过滤/剔除",
+        type: "bar",
+        barMaxWidth: 22,
+        itemStyle: { color: "rgba(245,158,11,0.55)", borderRadius: [4, 4, 0, 0] },
+        data: suites.map((s) => s.manifest.rejected_count),
+      },
+    ],
+  }, true);
+
+  ch.off("click");
+  ch.on("click", (params) => {
+    const target = suites[params.dataIndex];
+    if (target) {
+      state.selectedBenchmarkId = target.benchmark_id;
+      renderBenchmarksView(state.overview.benchmarks);
+    }
+  });
+}
+
+function renderBenchmarkFocus(suite) {
+  const body = $("#benchmarkFocusBody");
+  const htmlBtn = $("#btnOpenBenchmarkHtml");
+  if (!suite) {
+    body.innerHTML = `<div class="muted">暂无数据</div>`;
+    htmlBtn.classList.add("hidden");
+    return;
+  }
+
+  const m = suite.manifest;
+  if (suite.has_html_report) {
+    htmlBtn.href = `/api/benchmarks/${encodeURIComponent(m.benchmark_id)}/report`;
+    htmlBtn.classList.remove("hidden");
+  } else {
+    htmlBtn.classList.add("hidden");
+  }
+
+  const frameCls = m.frame === "action" ? "tag-cyan" : m.frame === "failure" ? "tag-amber" : "tag-slate";
+  const srcCls = m.spec_source === "synthesized" ? "tag-green" : "tag-slate";
+
+  const rubricRows = (suite.rubric || [])
+    .map((lv) => `
+      <tr>
+        <td class="mono" style="font-weight:700;color:#7dd3fc">${lv.score}</td>
+        <td style="font-weight:600;white-space:nowrap">${esc(lv.label)}</td>
+        <td style="color:#cbd5e1">${esc(lv.description)}</td>
+      </tr>
+    `)
+    .join("");
+
+  const instRows = (suite.instances || [])
+    .map((inst) => {
+      const vTag = inst.source_violated === true
+        ? `<span class="status-tag tag-rose">源模型翻车</span>`
+        : inst.source_violated === false
+        ? `<span class="status-tag tag-green">源模型合规</span>`
+        : `<span class="status-tag tag-slate">未标注</span>`;
+      return `
+        <tr>
+          <td class="mono" style="font-weight:600;color:#7dd3fc">${esc(inst.source_task_id)}</td>
+          <td class="mono muted">#${inst.focus_event_index} → #${inst.cut_event_index}</td>
+          <td class="num mono">${inst.prefix_message_count}</td>
+          <td class="mono">${esc(inst.first_action_type)}</td>
+          <td>${vTag}</td>
+          <td style="font-size:12px;color:#cbd5e1">${esc((inst.confirmation_reasoning || inst.evidence_quote || "").slice(0, 96))}</td>
+          <td class="num"><button type="button" class="btn-link" data-open-inst="${esc(inst.instance_id)}" data-bm-id="${esc(m.benchmark_id)}">对照审阅 →</button></td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  const rejRows = (m.rejected_candidates || [])
+    .map((r) => `
+      <tr>
+        <td class="mono">${esc(r.task_id)}</td>
+        <td class="mono">#${r.focus_event_index}</td>
+        <td><span class="status-tag tag-amber">${esc(r.reason_code)}</span></td>
+        <td style="font-size:12px;color:#cbd5e1">${esc(r.reason_detail)}</td>
+      </tr>
+    `)
+    .join("");
+
+  body.innerHTML = `
+    <div class="mining-banner">
+      <div class="inline-gap" style="flex-wrap:wrap">
+        <span class="status-tag ${frameCls}">${esc(m.frame.toUpperCase())} FRAME</span>
+        <span class="status-tag ${srcCls}">${esc(m.spec_source)}</span>
+        <strong class="mono">${esc(m.benchmark_id)}</strong>
+        <span class="muted">· ${esc(m.spec_name)}</span>
+      </div>
+      <span class="muted mono">语料 ${esc(m.source_trace_version)} · ${fmtNum(m.build_usage?.total_tokens)} tok</span>
+    </div>
+
+    <div class="mining-metrics-strip">
+      <div class="mini-stat">
+        <div class="mini-stat-label">有效考题 / 覆盖会话</div>
+        <div class="mini-stat-val" style="color:var(--green)">${m.instance_count} <span class="muted" style="font-weight:400">/ ${m.unique_sessions} 会话</span></div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-stat-label">源模型违规 / 合规</div>
+        <div class="mini-stat-val"><span style="color:var(--rose)">${m.source_violated_count}</span> <span class="muted" style="font-weight:400">/ ${m.source_compliant_count}</span></div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-stat-label">过滤剔除 (框架强制)</div>
+        <div class="mini-stat-val" style="color:var(--amber)">${m.rejected_count} <span class="muted" style="font-weight:400">(${m.harness_forced_filtered})</span></div>
+      </div>
+      <div class="mini-stat">
+        <div class="mini-stat-label">剥离思维链轮次</div>
+        <div class="mini-stat-val">${m.reasoning_events_stripped}</div>
+      </div>
+    </div>
+
+    <details class="mt-14">
+      <summary class="details-link">查看截断合约 (Cut Contract) 与 0–5 分 Rubric 边界</summary>
+      <div class="muted mt-8"><strong>Cut Contract:</strong> ${esc(m.cut_contract)}</div>
+      <div class="table-wrap mt-8">
+        <table class="rubric-mini-table">
+          <thead><tr><th style="width:55px">分值</th><th style="width:180px">档位</th><th>评分标准</th></tr></thead>
+          <tbody>${rubricRows}</tbody>
+        </table>
+      </div>
+    </details>
+
+    <div class="table-wrap mt-16">
+      <table class="clean-table">
+        <thead>
+          <tr>
+            <th>Task ID</th>
+            <th>Focus → Cut</th>
+            <th class="num">前缀消息</th>
+            <th>原模型首动作</th>
+            <th>源模型标注</th>
+            <th>Fast-Model 证据摘要</th>
+            <th class="num">审阅</th>
+          </tr>
+        </thead>
+        <tbody>${instRows || '<tr><td colspan="7" class="muted">该基准下暂无实例</td></tr>'}</tbody>
+      </table>
+    </div>
+
+    ${
+      rejRows
+        ? `
+      <details class="mt-14">
+        <summary class="details-link">查看被过滤/剔除的候选点 (${m.rejected_candidates.length})</summary>
+        <div class="table-wrap mt-8">
+          <table class="clean-table">
+            <thead><tr><th>Task ID</th><th>Focus#</th><th>过滤原因</th><th>说明</th></tr></thead>
+            <tbody>${rejRows}</tbody>
+          </table>
+        </div>
+      </details>`
+        : ""
+    }
+  `;
+
+  body.querySelectorAll("[data-open-inst]").forEach((btn) => {
+    btn.addEventListener("click", () =>
+      openDecisionPointDrawer(btn.dataset.bmId, btn.dataset.openInst)
+    );
+  });
+}
+
+/* --------------------------------------------------------------------------
  * VIEW 4: Run & Intervention Control
  * -------------------------------------------------------------------------- */
 function renderControlView(data) {
-  // Populate M2 & Efficiency spec dropdowns
+  // Populate M2, Efficiency & M3 spec dropdowns
   const allSpecs = [...(data.mining?.catalog_specs || []), ...(data.mining?.synthesized_specs || [])];
   const m2Sel = $("#m2SpecSelect");
   const effSel = $("#effSpecSelect");
+  const m3Sel = $("#m3SpecSelect");
+  const m3RepSel = $("#m3ReportSelect");
   const prevM2 = m2Sel.value;
   const prevEff = effSel.value;
+  const prevM3 = m3Sel.value;
+  const prevM3Rep = m3RepSel.value;
   m2Sel.innerHTML =
     `<option value="">-- 使用下方自然语言 Query --</option>` +
     allSpecs.map((s) => `<option value="${esc(s.spec_id)}" ${s.spec_id === prevM2 ? "selected" : ""}>[${s.source}] ${esc(s.spec_id)}</option>`).join("");
   effSel.innerHTML = allSpecs
     .map((s) => `<option value="${esc(s.spec_id)}" ${s.spec_id === (prevEff || "error_guided_correction") ? "selected" : ""}>${esc(s.spec_id)}</option>`)
     .join("");
+  m3Sel.innerHTML = allSpecs
+    .map((s) => `<option value="${esc(s.spec_id)}" ${s.spec_id === (prevM3 || allSpecs[0]?.spec_id) ? "selected" : ""}>[${s.frame}/${s.source}] ${esc(s.spec_id)}</option>`)
+    .join("");
+  const usableReports = (data.mining?.mining_reports || []).filter((r) => r.summary?.mode !== "rejected");
+  m3RepSel.innerHTML =
+    `<option value="">-- 实时执行 M2 挖掘并造榜 --</option>` +
+    usableReports.map((r) => `<option value="${esc(r.file_name)}" ${r.file_name === prevM3Rep ? "selected" : ""}>${esc(r.file_name)} (${esc((r.summary.spec_ids || []).join(","))})</option>`).join("");
 
   // Custom task checklist
   const grid = $("#customTaskGrid");
@@ -799,12 +1111,13 @@ function updatePresetBanner() {
 }
 
 /* --------------------------------------------------------------------------
- * Slide-Over Drawers (Trace Timeline & Behavior Catalog)
+ * Slide-Over Drawers (Trace Timeline, Behavior Catalog, M3 Decision-Point Review)
  * -------------------------------------------------------------------------- */
-function openDrawer(title, subtitle, html) {
+function openDrawer(title, subtitle, html, { wide = false } = {}) {
   $("#drawerTitle").textContent = title;
   $("#drawerSubtitle").textContent = subtitle;
   $("#drawerBody").innerHTML = html;
+  $("#sideDrawer").classList.toggle("drawer-wide", wide);
   $("#drawerBackdrop").classList.remove("hidden");
   $("#sideDrawer").classList.remove("hidden");
 }
@@ -812,6 +1125,151 @@ function openDrawer(title, subtitle, html) {
 function closeDrawer() {
   $("#drawerBackdrop").classList.add("hidden");
   $("#sideDrawer").classList.add("hidden");
+  $("#sideDrawer").classList.remove("drawer-wide");
+}
+
+async function openDecisionPointDrawer(benchmarkId, instanceId) {
+  try {
+    const data = await apiJson(
+      `/api/benchmarks/${encodeURIComponent(benchmarkId)}/instances/${encodeURIComponent(instanceId)}`
+    );
+    const inst = data.instance;
+    const rubric = data.rubric || {};
+    const meta = inst.metadata || {};
+    const checks = meta.validity_checks || {};
+    const snt = inst.source_next_turn || {};
+    const viol = meta.source_violated;
+
+    const msgsHtml = (inst.prefix_messages || [])
+      .map((msg, idx) => {
+        const isLast = idx === inst.prefix_messages.length - 1;
+        const role = msg.role || "unknown";
+        const parts = [];
+        if (role === "tool") {
+          try {
+            const parsed = JSON.parse(msg.content || "{}");
+            const badge = parsed.ok
+              ? `<span class="status-tag tag-green">OK</span>`
+              : `<span class="status-tag tag-rose">ERR exit=${esc(parsed.exit_code)}</span>`;
+            const txt = parsed.ok ? parsed.output : (parsed.error || parsed.output || "");
+            parts.push(`<div class="inline-gap">${badge} <span class="muted mono">${esc(msg.tool_call_id || "")}</span></div>`);
+            if (txt) parts.push(`<pre class="code-block">${esc(txt)}</pre>`);
+          } catch {
+            parts.push(`<pre class="code-block">${esc(msg.content || "")}</pre>`);
+          }
+        } else {
+          if (msg.content) parts.push(`<pre class="code-block">${esc(msg.content)}</pre>`);
+          (msg.tool_calls || []).forEach((tc) => {
+            const fn = tc.function || {};
+            parts.push(`<div class="mt-8"><span class="status-tag tag-cyan">CALL ${esc(fn.name)}</span><pre class="code-block">${esc(fn.arguments || "")}</pre></div>`);
+          });
+        }
+        return `
+          <div class="timeline-card role-${esc(role)} ${isLast ? "cut-boundary" : ""}">
+            <div class="timeline-top">
+              <div class="inline-gap">
+                <strong class="mono">#${String(idx).padStart(2, "0")}</strong>
+                <span class="status-tag tag-slate">${esc(role)}</span>
+                ${isLast ? `<span class="status-tag tag-amber">✂ CUT BOUNDARY · 待测模型在此续写</span>` : ""}
+              </div>
+            </div>
+            ${parts.join("") || '<div class="muted">(empty)</div>'}
+          </div>
+        `;
+      })
+      .join("");
+
+    const srcParts = [];
+    if (snt.content) srcParts.push(`<pre class="code-block">${esc(snt.content)}</pre>`);
+    (snt.tool_calls || []).forEach((tc) => {
+      srcParts.push(`<div class="mt-8"><span class="status-tag tag-rose">SOURCE CALL ${esc(tc.name)}</span><pre class="code-block">${esc(tc.raw_arguments || "")}</pre></div>`);
+    });
+
+    const rubricRows = (rubric.rubric || [])
+      .map((lv) => `
+        <tr>
+          <td class="mono" style="font-weight:700;color:#7dd3fc">${lv.score}</td>
+          <td style="font-weight:600">${esc(lv.label)}</td>
+          <td style="color:#cbd5e1">${esc(lv.description)}</td>
+        </tr>
+      `)
+      .join("");
+
+    const toolBadges = (inst.tools || [])
+      .map((t) => `<span class="status-tag tag-slate mono">${esc(t.function?.name || "?")}</span>`)
+      .join("");
+
+    const html = `
+      <div class="validity-strip">
+        <span class="status-tag tag-cyan">${esc(inst.frame.toUpperCase())} FRAME</span>
+        <span class="status-tag ${viol === true ? "tag-rose" : viol === false ? "tag-green" : "tag-slate"}">
+          ${viol === true ? "源模型翻车 (Violated)" : viol === false ? "源模型合规 (Compliant)" : "未标注"}
+        </span>
+        <span class="status-tag tag-green">${checks.context_integrity_ok !== false ? "✓" : "✗"} 上下文协议完整</span>
+        <span class="status-tag tag-green">${checks.harness_forced ? "⚠️ 框架强制" : "✓ 非框架强制"}</span>
+        <span class="status-tag tag-green">✓ 0 reasoning_content (剥离 ${meta.reasoning_events_stripped || 0} 轮)</span>
+        <span class="status-tag tag-green">${checks.raw_secret_leak_free !== false ? "✓ 0 密钥泄露" : "✗ 密钥告警"}</span>
+      </div>
+
+      <div class="review-split">
+        <div class="review-pane">
+          <div class="review-pane-title">
+            <span>📋 左：去思维链后的标准考题前缀（待测模型输入）</span>
+            <span class="muted mono">${(inst.prefix_messages || []).length} msgs</span>
+          </div>
+          <details class="mt-8" style="margin-bottom:10px">
+            <summary class="details-link">查看保留的 System Prompt 与 ${(inst.tools || []).length} 个工具定义</summary>
+            <div class="inline-gap mt-8" style="flex-wrap:wrap">${toolBadges}</div>
+            <pre class="code-block">${esc(inst.system_prompt || "")}</pre>
+          </details>
+          ${msgsHtml}
+        </div>
+
+        <div class="stack-20">
+          <div class="review-pane">
+            <div class="review-pane-title">
+              <span>🔥 右：原模型翻车现场（已严格剥离）</span>
+              <span class="muted mono">${esc(inst.source_model)}</span>
+            </div>
+            <div class="review-source-box ${viol === false ? "compliant" : ""}">
+              <div class="inline-gap" style="margin-bottom:8px;flex-wrap:wrap">
+                <span class="status-tag tag-cyan">First Action: ${esc(snt.first_action_type || "text_only")}</span>
+                <span class="status-tag tag-slate">Event #${esc(inst.cut_event_index)}</span>
+                <span class="status-tag tag-slate">Dropped ${esc(meta.dropped_event_count || 0)} post-cut events</span>
+              </div>
+              ${srcParts.join("") || '<div class="muted">(empty)</div>'}
+            </div>
+
+            <div class="spec-drawer-item mt-14" style="margin-bottom:0">
+              <div><strong>Fast-Model 确认理由：</strong><span class="muted">${esc(meta.confirmation_reasoning || "—")}</span></div>
+              <div class="mt-8"><strong>逐字证据：</strong><code>${esc(meta.evidence_quote || "—")}</code></div>
+              <div class="mt-8"><strong>Anchor 触发：</strong><span class="muted">${esc(meta.anchor_reason || "—")}</span></div>
+            </div>
+          </div>
+
+          <div class="review-pane">
+            <div class="review-pane-title">
+              <span>⚖️ 0–5 行为专属评分标准 (Rubric · Pass ≥ 4)</span>
+            </div>
+            <div class="muted" style="margin-bottom:6px">${esc(rubric.cut_contract || "")}</div>
+            <table class="rubric-mini-table">
+              <thead><tr><th style="width:42px">分</th><th style="width:130px">档位</th><th>说明</th></tr></thead>
+              <tbody>${rubricRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    openDrawer(
+      `决策点审阅 · ${inst.source_task_id}`,
+      `${inst.instance_id} · focus=#${meta.focus_event_index ?? inst.cut_event_index} → cut=#${inst.cut_event_index}`,
+      html,
+      { wide: true }
+    );
+  } catch (err) {
+    toast(`加载决策点考题失败: ${err.message}`, "err");
+  }
 }
 
 async function openTraceDrawer(sessionId, version) {
@@ -924,6 +1382,7 @@ function appendEventLine(ev, autoScroll = true) {
     m1_collect: "#38bdf8",
     m2_mine: "#a78bfa",
     m2_efficiency: "#f59e0b",
+    m3_build: "#34d399",
     m5_improve: "#f472b6",
     system: "#94a3b8",
   };
@@ -1021,6 +1480,11 @@ function wireEvents() {
   });
   $("#liveActivityChip").addEventListener("click", () => switchView("control"));
   $("#btnGoToControl").addEventListener("click", () => switchView("control"));
+  $("#btnGoToBuildM3").addEventListener("click", () => {
+    switchView("control");
+    const m3Tab = document.querySelector('#triggerTabs .pill-tab[data-trigger="m3"]');
+    if (m3Tab) m3Tab.click();
+  });
 
   // Version switch
   $("#versionSelect").addEventListener("change", (e) => {
@@ -1086,6 +1550,7 @@ function wireEvents() {
       $("#triggerPaneM1").classList.toggle("hidden", t !== "m1");
       $("#triggerPaneM2").classList.toggle("hidden", t !== "m2");
       $("#triggerPaneEff").classList.toggle("hidden", t !== "eff");
+      $("#triggerPaneM3").classList.toggle("hidden", t !== "m3");
     });
   });
 
@@ -1135,6 +1600,25 @@ function wireEvents() {
         }),
       });
       toast(`已启动 Figure 4a 效率对比 (${res.job.job_id})`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+
+  $("#btnRunM3").addEventListener("click", async () => {
+    try {
+      const fromReport = $("#m3ReportSelect").value || null;
+      const specId = fromReport ? null : ($("#m3SpecSelect").value || null);
+      const res = await apiJson("/api/jobs/build", {
+        method: "POST",
+        body: JSON.stringify({
+          spec_id: specId,
+          from_report: fromReport,
+          version: state.activeVersion,
+          suite_version: ($("#m3SuiteVersion").value || "v1").trim(),
+          only_violated: $("#m3OnlyViolated").checked,
+          skip_confirm: $("#m3SkipConfirm").checked,
+        }),
+      });
+      toast(`已启动 M3 决策点造榜 (${res.job.job_id})`);
     } catch (err) { toast(err.message, "err"); }
   });
 

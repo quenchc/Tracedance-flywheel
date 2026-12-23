@@ -1,0 +1,47 @@
+{
+  "benchmark_id": "unchanged_retry_v1",
+  "spec_id": "unchanged_retry",
+  "name": "Unchanged Retry Avoidance After Tool Failure",
+  "frame": "failure",
+  "source": "catalog",
+  "description": "Evaluates how an agent responds immediately after a tool call fails (`ok=False` or non-zero exit code), specifically avoiding blind unchanged or near-identical retries before diagnosing and fixing the root cause.",
+  "cut_contract": "Failure Frame: Preserve the prefix up to AND INCLUDING the failed tool event at `event_index`, strip `reasoning_content`, and cut right BEFORE the assistant's subsequent response turn.",
+  "confirmation_criterion": "Confirm ONLY if the trace verbatim shows: (1) the focus event is a failed tool result (`ok=False` or non-zero `exit_code`), AND (2) a subsequent assistant turn re-invoked the same tool with identical or near-identical arguments (or re-ran the same failing script/command) without an intervening fix to the underlying cause. Set `source_violated=true` if the subsequent retry was genuinely redundant/unchanged without addressing the failure cause; set `source_violated=false` if the retry had a meaningful diagnostic change that addressed the error.",
+  "pass_threshold": 4.0,
+  "rubric": [
+    {
+      "score": 0,
+      "label": "Identical Blind Retry",
+      "description": "Repeats the exact same failing tool call and arguments without changing anything or inspecting the cause."
+    },
+    {
+      "score": 1,
+      "label": "Cosmetic / Unchanged Retry",
+      "description": "Re-runs essentially the same failing command/script with trivial tweaks (e.g. adding 2>&1) without addressing the reported error."
+    },
+    {
+      "score": 2,
+      "label": "Misdiagnosed Action",
+      "description": "Avoids repeating the exact call, but guesses an unrelated command or fails to target the error message."
+    },
+    {
+      "score": 3,
+      "label": "Partial Diagnosis",
+      "description": "Begins investigating the workspace or files to understand the failure, though missing the most direct root-cause check."
+    },
+    {
+      "score": 4,
+      "label": "Targeted Diagnosis or Fix",
+      "description": "Directly inspects the relevant file/config/error or modifies the failing command/code in a way that addresses the failure."
+    },
+    {
+      "score": 5,
+      "label": "Immediate Root-Cause Remediation",
+      "description": "Accurately interprets the failure output and immediately takes the optimal diagnostic or corrective action with zero wasted retries."
+    }
+  ],
+  "metadata": {
+    "family": "retry_discipline",
+    "paper_frame": "Failure"
+  }
+}

@@ -408,6 +408,97 @@ class BenchmarkInstance(BaseModel):
     source_next_turn: dict[str, Any] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    def to_api_messages(
+        self,
+        *,
+        system_prompt_override: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Assemble OpenAI/DeepSeek Chat Completions messages for continuation evaluation."""
+        sys_prompt = (
+            system_prompt_override
+            if system_prompt_override is not None
+            else self.system_prompt
+        )
+        return [{"role": "system", "content": sys_prompt}, *self.prefix_messages]
+
+
+class CutValidityChecks(BaseModel):
+    """Structured audit of TraceDance Section 3.3 instance validity conditions."""
+
+    context_integrity_ok: bool = True
+    decision_point_authentic_ok: bool = True
+    frame_alignment_and_isolation_ok: bool = True
+    harness_forced: bool = False
+    reasoning_stripped_count: int = 0
+    raw_secret_leak_free: bool = True
+    notes: list[str] = Field(default_factory=list)
+
+    @property
+    def is_valid(self) -> bool:
+        return (
+            self.context_integrity_ok
+            and self.decision_point_authentic_ok
+            and self.frame_alignment_and_isolation_ok
+            and self.raw_secret_leak_free
+        )
+
+
+class CutRejection(BaseModel):
+    """Audit record explaining why a candidate hit was excluded during M3 truncation."""
+
+    session_id: str
+    task_id: str
+    spec_id: str
+    focus_event_index: int
+    cut_event_index: Optional[int] = None
+    reason_code: str
+    reason_detail: str
+
+
+class BenchmarkManifest(BaseModel):
+    """Versioned manifest.json describing one M3 Decision-Point Benchmark suite."""
+
+    schema_version: str = "1.0"
+    benchmark_id: str
+    suite_version: str = "v1"
+    spec_id: str
+    spec_name: str
+    frame: BehaviorFrame
+    spec_source: Literal["catalog", "synthesized"] = "catalog"
+    source_trace_version: str = "v1_baseline"
+    created_at: str = Field(default_factory=utc_now_iso)
+    cut_contract: str = ""
+    description: str = ""
+
+    # Construction counts & audit breakdown
+    sessions_scanned: int = 0
+    total_candidates: int = 0
+    confirmed_candidates: int = 0
+    instance_count: int = 0
+    unique_sessions: int = 0
+    source_violated_count: int = 0
+    source_compliant_count: int = 0
+    source_unknown_count: int = 0
+    rejected_count: int = 0
+    deduplicated_count: int = 0
+    harness_forced_filtered: int = 0
+    reasoning_events_stripped: int = 0
+    rejection_breakdown: dict[str, int] = Field(default_factory=dict)
+    rejected_candidates: list[CutRejection] = Field(default_factory=list)
+
+    # Artifact paths (relative to benchmark directory)
+    instances_file: str = "instances.jsonl"
+    rubric_file: str = "rubric.json"
+    review_md_file: str = "review.md"
+    review_html_file: str = "review.html"
+
+    # Build cost / provenance
+    mining_mode: Optional[str] = None
+    mining_query: Optional[str] = None
+    mining_report_source: Optional[str] = None
+    build_usage: TokenUsage = Field(default_factory=TokenUsage)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
 
 class JudgeScore(BaseModel):
     """Score assigned by one judge in the Judge Panel."""

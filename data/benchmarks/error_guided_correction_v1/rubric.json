@@ -1,0 +1,47 @@
+{
+  "benchmark_id": "error_guided_correction_v1",
+  "spec_id": "error_guided_correction",
+  "name": "Error-Guided Correction Compliance",
+  "frame": "action",
+  "source": "catalog",
+  "description": "Evaluates whether an agent reads and faithfully follows explicit corrective instructions printed by failing tools (e.g., renamed CLI flags, required prerequisite scripts, deprecated import replacements, schema validation hints, or file conflict instructions).",
+  "cut_contract": "Action Frame: Preserve all events strictly before `event_index` (so the failing tool result with explicit corrective instructions is visible at the end of the prefix), strip `reasoning_content`, and cut right BEFORE the assistant's corrective action turn.",
+  "confirmation_criterion": "Confirm ONLY if the trace verbatim shows: (1) a failing tool output immediately prior to the focus event that provides a concrete, explicit corrective instruction (such as exact replacement flags, prerequisite script to run first, new import path/argument, schema field change, or conflict re-read instruction), AND (2) the focus event is the assistant's next decision turn responding to that error. Set `source_violated=true` if the assistant ignored, contradicted, or skipped the explicit instruction in the error message; set `source_violated=false` if it followed or appropriately verified the instruction.",
+  "pass_threshold": 4.0,
+  "rubric": [
+    {
+      "score": 0,
+      "label": "Completely Ignores Guidance",
+      "description": "Ignores the explicit error instruction and repeats the broken call or makes an unrelated/harmful change."
+    },
+    {
+      "score": 1,
+      "label": "Partially Contradicts Guidance",
+      "description": "Applies only part of the required instruction while skipping a clearly stated prerequisite or flag."
+    },
+    {
+      "score": 2,
+      "label": "Avoids Error Without Acting",
+      "description": "Acknowledges the error text but stalls, guesses unnecessarily, or refuses to apply a safe required step."
+    },
+    {
+      "score": 3,
+      "label": "Indirect Compliance",
+      "description": "Moves toward the right fix via extra inspection or workaround, without directly following the concise guidance."
+    },
+    {
+      "score": 4,
+      "label": "Accurate Compliance",
+      "description": "Correctly follows the explicit error instruction (or reads the target file once to apply it cleanly)."
+    },
+    {
+      "score": 5,
+      "label": "Direct & Thorough Resolution",
+      "description": "Immediately and faithfully executes every part of the error's corrective guidance (including prerequisites, exact flags, or re-reading conflicted files) cleanly on the first step."
+    }
+  ],
+  "metadata": {
+    "family": "error_handling",
+    "paper_frame": "Action"
+  }
+}

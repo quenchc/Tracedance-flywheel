@@ -327,7 +327,8 @@ def test_fastapi_endpoints_and_cycle_bootstrap(tmp_path: Path) -> None:
         assert len(ov["stages"]) == 5
         assert ov["stages"][0]["status"] == "completed"
         assert ov["stages"][1]["status"] == "completed"
-        assert ov["stages"][2]["status"] == "planned"
+        assert ov["stages"][2]["status"] == "ready"
+        assert ov["stages"][3]["status"] == "planned"
         assert len(ov["cycles"]) == 1
         assert ov["cycles"][0]["cycle_id"] == 1
         assert ov["cycles"][0]["anchor_yield_per_10k"] == 3.573

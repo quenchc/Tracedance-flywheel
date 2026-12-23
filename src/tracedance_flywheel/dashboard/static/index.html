@@ -21,8 +21,9 @@
 
       <nav class="nav-tabs" id="mainNavTabs" role="tablist">
         <button type="button" class="nav-tab active" data-view="overview" role="tab">总览与演化</button>
-        <button type="button" class="nav-tab" data-view="mining" role="tab">M2 挖掘与效率</button>
         <button type="button" class="nav-tab" data-view="traces" role="tab">M1 轨迹库</button>
+        <button type="button" class="nav-tab" data-view="mining" role="tab">M2 挖掘与效率</button>
+        <button type="button" class="nav-tab" data-view="benchmarks" role="tab">M3 基准考题</button>
         <button type="button" class="nav-tab" data-view="control" role="tab">运行与干预</button>
       </nav>
 
@@ -170,6 +171,37 @@
     </section>
 
     <!-- ===================================================================
+         VIEW 3.5: M3 决策点基准考题 (Three-Frame Benchmarks + Side-by-Side Drawer)
+         =================================================================== -->
+    <section class="view-pane hidden" id="view-benchmarks">
+      <div class="hero-kpis" id="m3Kpis"></div>
+
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>版本化决策点基准分布（Action / Failure / Claim 三帧）</h2>
+            <p class="sub">无环境回放截断 · 严格剥离源模型 reasoning_content 与截断点后事件 · 点击柱子切换下方审阅</p>
+          </div>
+          <button type="button" class="btn-outline" id="btnGoToBuildM3">+ 构建新基准</button>
+        </div>
+        <div id="chartM3Benchmarks" class="chart-compact"></div>
+      </div>
+
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>决策点考题审阅台</h2>
+            <p class="sub">切换版本化 Benchmark，点击任意实例「对照审阅」展开左右对比抽屉（去思维链考题前缀 vs 原翻车现场 &amp; Rubric）</p>
+          </div>
+          <a id="btnOpenBenchmarkHtml" class="btn-outline hidden" href="#" target="_blank" rel="noopener">打开独立 HTML 审阅报告 ↗</a>
+        </div>
+
+        <div class="pill-tabs" id="benchmarkTabs"></div>
+        <div id="benchmarkFocusBody" class="mt-16"></div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
          VIEW 4: 运行与干预 (All Actions, Mode Switch, Workbench, SSE Log)
          =================================================================== -->
     <section class="view-pane hidden" id="view-control">
@@ -216,6 +248,7 @@
               <button type="button" class="pill-tab active" data-trigger="m1">M1 采集轨迹</button>
               <button type="button" class="pill-tab" data-trigger="m2">M2 行为挖掘</button>
               <button type="button" class="pill-tab" data-trigger="eff">Figure 4a 效率对比</button>
+              <button type="button" class="pill-tab" data-trigger="m3">M3 决策点造榜</button>
             </div>
 
             <!-- Trigger M1 -->
@@ -279,6 +312,37 @@
               <div class="action-row mt-14">
                 <span class="muted">将实跑对比三策略检索效率（消耗真实 API Token）</span>
                 <button type="button" class="btn-primary" id="btnRunEff">▶ 运行效率对比</button>
+              </div>
+            </div>
+
+            <!-- Trigger M3 Benchmark Build -->
+            <div class="trigger-pane mt-14 hidden" id="triggerPaneM3">
+              <div class="field-row">
+                <div class="field">
+                  <label>行为规范 (Spec ID)</label>
+                  <select id="m3SpecSelect"></select>
+                </div>
+                <div class="field field-sm">
+                  <label>套件版本</label>
+                  <input type="text" id="m3SuiteVersion" value="v1" />
+                </div>
+              </div>
+              <div class="field mt-10">
+                <label>或直接复用已有 M2 挖掘报告（0 额外 Token）</label>
+                <select id="m3ReportSelect"></select>
+              </div>
+              <div class="action-row mt-14">
+                <div class="inline-gap">
+                  <label class="check-row">
+                    <input type="checkbox" id="m3OnlyViolated" />
+                    <span>仅保留源模型违规题</span>
+                  </label>
+                  <label class="check-row">
+                    <input type="checkbox" id="m3SkipConfirm" />
+                    <span>仅 CPU 锚点 (0 Token)</span>
+                  </label>
+                </div>
+                <button type="button" class="btn-primary" id="btnRunM3">▶ 构建 M3 基准</button>
               </div>
             </div>
           </div>

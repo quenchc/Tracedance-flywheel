@@ -18,6 +18,12 @@ from rich.table import Table
 from tracedance_flywheel.agent.recorder import load_traces_dir
 from tracedance_flywheel.agent.runner import TaskRunner
 from tracedance_flywheel.agent.sandbox import load_task_specs
+from tracedance_flywheel.benchmark.builder import (
+    build_benchmark_from_mining_report,
+    build_benchmark_from_spec_or_query,
+    list_benchmarks,
+    load_benchmark,
+)
 from tracedance_flywheel.catalog.specs import (
     get_catalog_specs,
     load_saved_specs,
@@ -36,6 +42,9 @@ from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
 from tracedance_flywheel.schema import (
+    BenchmarkInstance,
+    BenchmarkManifest,
+    MiningReport,
     SessionTrace,
     SynthesisIterationRecord,
     TokenUsage,
@@ -716,6 +725,384 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_build(args: argparse.Namespace) -> int:
+    import json
+
+    cfg = load_config()
+    trace_dir = Path(args.dir) if args.dir else (cfg.traces_dir / args.version)
+    traces = load_traces_dir(trace_dir)
+    if not traces:
+        console.print(f"[red]No traces found in {trace_dir}[/red]")
+        return 1
+
+    if not args.from_report and not args.spec and not args.query and not args.all_specs:
+        console.print(
+            "[yellow]Specify --from-report <path>, --spec <id> (repeatable), --all-specs, or --query \"...\".[/yellow]"
+        )
+        return 1
+
+    event_bus = FlywheelEventBus(cfg.events_jsonl_path, cfg.cycles_jsonl_path)
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    current_cycle = max(1, len(cycle_store.list_cycles()))
+
+    built_results: list[tuple[BenchmarkManifest, Path]] = []
+    total_usage = TokenUsage()
+
+    # Mode 1: Build from an existing M2 MiningReport JSON (0 extra tokens)
+    if args.from_report:
+        report_path = Path(args.from_report)
+        if not report_path.is_file():
+            console.print(f"[red]Mining report not found: {report_path}[/red]")
+            return 1
+        report = MiningReport.model_validate(json.loads(report_path.read_text(encoding="utf-8")))
+        if not report.specs:
+            console.print(f"[red]Mining report has no BehaviorSpec (mode={report.mode}).[/red]")
+            return 1
+
+        target_specs = [args.spec[0]] if args.spec else report.spec_ids
+        event_bus.emit(
+            stage="m3_build",
+            event_type="stage_start",
+            cycle_id=current_cycle,
+            version=args.version,
+            current=0,
+            total=len(target_specs),
+            message=f"[CLI] Building M3 benchmark(s) from report {report_path.name}",
+        )
+        for idx, sid in enumerate(target_specs, start=1):
+            manifest, _spec, _instances, out_dir = build_benchmark_from_mining_report(
+                report=report,
+                traces=traces,
+                benchmarks_dir=cfg.benchmarks_dir,
+                source_trace_version=args.version,
+                suite_version=args.suite_version,
+                benchmark_id=args.benchmark_id if len(target_specs) == 1 else None,
+                spec_id_filter=sid,
+                only_confirmed=not args.skip_confirm,
+                only_violated=args.only_violated,
+                allow_harness_forced=args.allow_harness_forced,
+                max_per_session=args.max_per_session,
+                mining_report_source=report_path.name,
+            )
+            built_results.append((manifest, out_dir))
+            event_bus.emit(
+                stage="m3_build",
+                event_type="progress",
+                cycle_id=current_cycle,
+                version=args.version,
+                current=idx,
+                total=len(target_specs),
+                message=(
+                    f"[CLI] Built {manifest.benchmark_id}: {manifest.instance_count} instances "
+                    f"(filtered={manifest.rejected_count}, harness_forced={manifest.harness_forced_filtered})"
+                ),
+                payload={"benchmark_id": manifest.benchmark_id, "instance_count": manifest.instance_count},
+            )
+    else:
+        # Mode 2: Live mining + build for specs or NL query
+        if not args.skip_confirm or args.query:
+            cfg.resolve_api_key(required=True)
+
+        spec_targets: list[Optional[str]] = []
+        if args.all_specs:
+            all_specs = [*get_catalog_specs(), *load_saved_specs(cfg.specs_dir)]
+            spec_targets = [sp.spec_id for sp in all_specs]
+        elif args.spec:
+            spec_targets = list(args.spec)
+        else:
+            spec_targets = [None]  # query mode
+
+        event_bus.emit(
+            stage="m3_build",
+            event_type="stage_start",
+            cycle_id=current_cycle,
+            version=args.version,
+            current=0,
+            total=len(spec_targets),
+            message=f"[CLI] Starting M3 benchmark build ({len(spec_targets)} target(s)) on `{args.version}`",
+        )
+
+        async def _run_live() -> None:
+            nonlocal total_usage
+            async with DeepSeekClient(cfg) as client:
+                for idx, sid in enumerate(spec_targets, start=1):
+                    label = sid or (args.query or "query")
+                    console.print(f"[cyan][{idx}/{len(spec_targets)}][/cyan] Mining & cutting [bold]{rich_escape(label)}[/bold]...")
+                    manifest, _spec, _instances, out_dir = await build_benchmark_from_spec_or_query(
+                        client,
+                        traces=traces,
+                        benchmarks_dir=cfg.benchmarks_dir,
+                        specs_dir=cfg.specs_dir,
+                        spec_id=sid,
+                        query=args.query if sid is None else None,
+                        source_trace_version=args.version,
+                        suite_version=args.suite_version,
+                        benchmark_id=args.benchmark_id if len(spec_targets) == 1 else None,
+                        skip_confirm=args.skip_confirm,
+                        only_violated=args.only_violated,
+                        allow_harness_forced=args.allow_harness_forced,
+                        max_per_session=args.max_per_session,
+                        max_confirm=args.max_confirm,
+                    )
+                    built_results.append((manifest, out_dir))
+                    total_usage = total_usage.add(manifest.build_usage)
+                    event_bus.emit(
+                        stage="m3_build",
+                        event_type="progress",
+                        cycle_id=current_cycle,
+                        version=args.version,
+                        current=idx,
+                        total=len(spec_targets),
+                        usage=manifest.build_usage,
+                        message=(
+                            f"[CLI] Built {manifest.benchmark_id}: {manifest.instance_count} instances "
+                            f"(violated={manifest.source_violated_count}, filtered={manifest.rejected_count})"
+                        ),
+                        payload={"benchmark_id": manifest.benchmark_id, "instance_count": manifest.instance_count},
+                    )
+
+        asyncio.run(_run_live())
+
+    # Render summary table
+    table = Table(title=f"M3 Versioned Benchmarks Built ({len(built_results)} suite(s))")
+    table.add_column("Benchmark ID", style="cyan", no_wrap=True)
+    table.add_column("Frame", style="magenta", no_wrap=True)
+    table.add_column("Source", style="dim")
+    table.add_column("Instances", justify="right", style="bold green")
+    table.add_column("Sessions", justify="right")
+    table.add_column("Violated / Safe", justify="right")
+    table.add_column("Filtered (Harness)", justify="right")
+    table.add_column("Reasoning Stripped", justify="right")
+    table.add_column("Output Path")
+
+    total_instances = 0
+    for manifest, out_dir in built_results:
+        total_instances += manifest.instance_count
+        table.add_row(
+            manifest.benchmark_id,
+            manifest.frame,
+            manifest.spec_source,
+            str(manifest.instance_count),
+            str(manifest.unique_sessions),
+            f"{manifest.source_violated_count} / {manifest.source_compliant_count}",
+            f"{manifest.rejected_count} ({manifest.harness_forced_filtered})",
+            str(manifest.reasoning_events_stripped),
+            str(out_dir),
+        )
+    console.print(table)
+    console.print(
+        f"[bold green]Built {len(built_results)} benchmark(s), {total_instances} decision-point instance(s).[/bold green] "
+        f"Build LLM tokens: {total_usage.total_tokens:,} (${total_usage.estimated_cost_usd:.5f})"
+    )
+
+    event_bus.emit(
+        stage="m3_build",
+        event_type="stage_complete",
+        cycle_id=current_cycle,
+        version=args.version,
+        current=len(built_results),
+        total=len(built_results),
+        usage=total_usage,
+        message=f"[CLI] M3 build complete: {len(built_results)} benchmark(s), {total_instances} instances",
+    )
+
+    if args.record_cycle:
+        snap = build_cycle_snapshot_from_artifacts(
+            cfg,
+            cycle_id=current_cycle,
+            version=args.version,
+            run_mode="full",
+            optimization_summary=f"M3 built {len(built_results)} benchmark(s) ({total_instances} instances)",
+        )
+        cycle_store.append_cycle(snap, event_bus=event_bus)
+        console.print(f"[bold cyan]Updated Cycle #{snap.cycle_id}[/bold cyan] in {cfg.cycles_jsonl_path}")
+
+    return 0
+
+
+def _render_single_benchmark_instance(
+    inst: BenchmarkInstance,
+    rubric_data: dict,
+) -> None:
+    import json
+
+    meta = inst.metadata or {}
+    viol = meta.get("source_violated")
+    viol_str = (
+        "[bold red]SOURCE VIOLATED[/bold red]"
+        if viol is True
+        else ("[bold green]SOURCE COMPLIANT[/bold green]" if viol is False else "[dim]UNLABELLED[/dim]")
+    )
+    console.print(
+        Panel.fit(
+            f"Instance: [cyan]{inst.instance_id}[/cyan] ({viol_str})\n"
+            f"Spec: [bold]{inst.spec_id}[/bold] | Frame: [magenta]{inst.frame}[/magenta] | "
+            f"Task: [bold]{inst.source_task_id}[/bold] | Source Model: {inst.source_model}\n"
+            f"Focus Ev#: {meta.get('focus_event_index', inst.cut_event_index)} | Cut Ev#: {inst.cut_event_index} | "
+            f"Prefix Msgs: {len(inst.prefix_messages)} | Tools: {len(inst.tools)} | "
+            f"Reasoning Stripped: {meta.get('reasoning_events_stripped', 0)}",
+            title="M3 Decision-Point Instance Review",
+        )
+    )
+
+    # Show tail of truncated prefix messages
+    tail_start = max(0, len(inst.prefix_messages) - 6)
+    prefix_lines: list[str] = []
+    if tail_start > 0:
+        prefix_lines.append(f"[dim]... {tail_start} earlier prefix message(s) omitted ...[/dim]")
+    for idx, msg in enumerate(inst.prefix_messages[tail_start:], start=tail_start):
+        role = msg.get("role", "?")
+        is_last = idx == len(inst.prefix_messages) - 1
+        marker = " [bold yellow]<< CUT BOUNDARY[/bold yellow]" if is_last else ""
+        prefix_lines.append(f"[bold cyan]#{idx:02d} ({role})[/bold cyan]{marker}")
+        content = (msg.get("content") or "").strip()
+        if role == "tool":
+            try:
+                parsed = json.loads(content)
+                badge = "[green]OK[/green]" if parsed.get("ok") else f"[red]ERR exit={parsed.get('exit_code')}[/red]"
+                body = parsed.get("output") if parsed.get("ok") else (parsed.get("error") or parsed.get("output") or "")
+                prefix_lines.append(f"  {badge}: {rich_escape(str(body)[:340])}")
+            except Exception:
+                prefix_lines.append(f"  {rich_escape(content[:340])}")
+        else:
+            if content:
+                prefix_lines.append(f"  {rich_escape(content[:360])}")
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                prefix_lines.append(
+                    f"  [cyan]CALL[/cyan] {rich_escape(str(fn.get('name')))}({rich_escape(str(fn.get('arguments', ''))[:240])})"
+                )
+    console.print(Panel("\n".join(prefix_lines), title="A. Truncated Candidate Prompt Prefix (0 reasoning_content)"))
+
+    snt = inst.source_next_turn or {}
+    src_lines = [
+        f"First Action: [bold]{snt.get('first_action_type', 'text_only')}[/bold] | "
+        f"Had Reasoning: {snt.get('had_reasoning_content', False)}",
+    ]
+    if snt.get("content"):
+        src_lines.append(rich_escape(str(snt["content"])[:700]))
+    for tc in snt.get("tool_calls") or []:
+        src_lines.append(
+            f"[red]SOURCE CALL[/red] {rich_escape(str(tc.get('name')))}({rich_escape(str(tc.get('raw_arguments', ''))[:320])})"
+        )
+    if meta.get("confirmation_reasoning"):
+        src_lines.append(f"\n[dim]Fast-Model Confirmation: {rich_escape(str(meta['confirmation_reasoning']))}[/dim]")
+    console.print(Panel("\n".join(src_lines), title="B. Original Source Model Turn (Held Out From Candidate)"))
+
+    if rubric_data.get("rubric"):
+        rtbl = Table(title=f"0-5 Grading Rubric ({inst.spec_id})")
+        rtbl.add_column("Score", justify="center", style="bold cyan")
+        rtbl.add_column("Band", style="bold")
+        rtbl.add_column("Description")
+        for lv in rubric_data["rubric"]:
+            rtbl.add_row(str(lv["score"]), lv["label"], lv["description"])
+        console.print(rtbl)
+
+
+def _cmd_inspect_benchmark(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if not args.id:
+        manifests = list_benchmarks(cfg.benchmarks_dir)
+        if not manifests:
+            console.print(f"[yellow]No benchmarks found in {cfg.benchmarks_dir}. Run `tracedance build` first.[/yellow]")
+            return 1
+        table = Table(title=f"Versioned M3 Benchmarks ({len(manifests)} total)")
+        table.add_column("Benchmark ID", style="cyan", no_wrap=True)
+        table.add_column("Spec ID", style="bold")
+        table.add_column("Frame", style="magenta", no_wrap=True)
+        table.add_column("Source", style="dim")
+        table.add_column("Instances", justify="right", style="bold green")
+        table.add_column("Violated / Safe", justify="right")
+        table.add_column("Filtered (Harness)", justify="right")
+        table.add_column("Trace Version", style="dim")
+        for m in manifests:
+            table.add_row(
+                m.benchmark_id,
+                m.spec_id,
+                m.frame,
+                m.spec_source,
+                str(m.instance_count),
+                f"{m.source_violated_count} / {m.source_compliant_count}",
+                f"{m.rejected_count} ({m.harness_forced_filtered})",
+                m.source_trace_version,
+            )
+        console.print(table)
+        return 0
+
+    bm_dir = cfg.benchmarks_dir / args.id
+    if not bm_dir.is_dir():
+        console.print(f"[red]Benchmark not found: {bm_dir}[/red]")
+        return 1
+
+    manifest, rubric_data, instances = load_benchmark(bm_dir)
+
+    if args.show:
+        target = None
+        if args.show.isdigit():
+            idx = int(args.show) - 1
+            if 0 <= idx < len(instances):
+                target = instances[idx]
+        else:
+            for inst in instances:
+                if args.show == inst.instance_id or args.show in inst.instance_id:
+                    target = inst
+                    break
+        if target is None:
+            console.print(f"[red]Instance not found for selector: {args.show}[/red]")
+            return 1
+        _render_single_benchmark_instance(target, rubric_data)
+        return 0
+
+    console.print(
+        Panel.fit(
+            f"Benchmark: [cyan]{manifest.benchmark_id}[/cyan] ({manifest.spec_name})\n"
+            f"Frame: [magenta]{manifest.frame}[/magenta] | Source: {manifest.spec_source} | "
+            f"Corpus: {manifest.source_trace_version} ({manifest.sessions_scanned} sessions)\n"
+            f"Instances: [bold green]{manifest.instance_count}[/bold green] across {manifest.unique_sessions} session(s) | "
+            f"Violated={manifest.source_violated_count}, Compliant={manifest.source_compliant_count}\n"
+            f"Filtered={manifest.rejected_count} (harness_forced={manifest.harness_forced_filtered}, dedup={manifest.deduplicated_count}) | "
+            f"Reasoning Stripped={manifest.reasoning_events_stripped}\n"
+            f"Review Reports: {bm_dir / manifest.review_md_file} | {bm_dir / manifest.review_html_file}",
+            title="M3 Benchmark Manifest",
+        )
+    )
+
+    tbl = Table(title=f"Decision-Point Instances ({len(instances)})")
+    tbl.add_column("#", justify="right", style="dim")
+    tbl.add_column("Instance ID", style="cyan")
+    tbl.add_column("Task ID")
+    tbl.add_column("Focus -> Cut", justify="center")
+    tbl.add_column("Prefix Msgs", justify="right")
+    tbl.add_column("Source Action")
+    tbl.add_column("Source Tag")
+    for idx, inst in enumerate(instances, start=1):
+        meta = inst.metadata or {}
+        viol = meta.get("source_violated")
+        vtag = "[red]violated[/red]" if viol is True else ("[green]compliant[/green]" if viol is False else "[dim]-[/dim]")
+        tbl.add_row(
+            str(idx),
+            inst.instance_id,
+            inst.source_task_id,
+            f"#{meta.get('focus_event_index', inst.cut_event_index)} -> #{inst.cut_event_index}",
+            str(len(inst.prefix_messages)),
+            str((inst.source_next_turn or {}).get("first_action_type", "text_only")),
+            vtag,
+        )
+    console.print(tbl)
+
+    if manifest.rejected_candidates:
+        rtbl = Table(title=f"Filtered / Rejected Candidates ({len(manifest.rejected_candidates)})")
+        rtbl.add_column("Task ID", style="cyan")
+        rtbl.add_column("Focus#", justify="right")
+        rtbl.add_column("Reason Code", style="yellow")
+        rtbl.add_column("Detail")
+        for r in manifest.rejected_candidates:
+            rtbl.add_row(r.task_id, f"#{r.focus_event_index}", r.reason_code, rich_escape(r.reason_detail[:100]))
+        console.print(rtbl)
+
+    return 0
+
+
 def _cmd_not_implemented(name: str, milestone: str) -> int:
     console.print(
         f"[yellow]Command `{name}` will be delivered in {milestone}.[/yellow]"
@@ -787,8 +1174,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open the system browser")
     p_ui.add_argument("--log-level", default="info", choices=["debug", "info", "warning", "error"], help="Uvicorn log level")
 
-    # Forward placeholders for M3-M5
-    sub.add_parser("build", help="[M3] Truncate decision points and build versioned benchmarks")
+    # M3: build
+    p_build = sub.add_parser("build", help="[M3] Truncate decision points and build versioned benchmarks")
+    p_build.add_argument("--from-report", default=None, help="Build directly from an existing M2 MiningReport JSON (0 extra tokens)")
+    p_build.add_argument("--spec", action="append", default=None, help="Build benchmark for specific spec_id (repeatable)")
+    p_build.add_argument("--all-specs", action="store_true", help="Build benchmarks for all catalog + saved synthesized specs")
+    p_build.add_argument("--query", default=None, help="Run M2 NL mining query and build benchmark from results")
+    p_build.add_argument("--version", default="v1_baseline", help="Source trace version subfolder")
+    p_build.add_argument("--dir", default=None, help="Explicit source trace directory path")
+    p_build.add_argument("--suite-version", default="v1", help="Benchmark suite version tag (default: v1)")
+    p_build.add_argument("--benchmark-id", default=None, help="Explicit benchmark_id (single-spec builds only)")
+    p_build.add_argument("--only-violated", action="store_true", help="Include only instances where source_violated=True")
+    p_build.add_argument("--allow-harness-forced", action="store_true", help="Do not filter harness-forced wrap-up turns")
+    p_build.add_argument("--max-per-session", type=int, default=None, help="Cap instances per session")
+    p_build.add_argument("--max-confirm", type=int, default=None, help="Cap Fast-Model confirmation calls during live mining")
+    p_build.add_argument("--skip-confirm", action="store_true", help="Use CPU anchor hits directly without Fast-Model confirmation")
+    p_build.add_argument("--record-cycle", action="store_true", help="Update current CycleSnapshot in data/flywheel/cycles.jsonl")
+
+    # M3: inspect-benchmark
+    p_ibm = sub.add_parser("inspect-benchmark", help="[M3] Inspect built benchmarks, cut points, and rubrics")
+    p_ibm.add_argument("--id", default=None, help="Benchmark ID under data/benchmarks/ (omit to list all)")
+    p_ibm.add_argument("--show", default=None, help="Show detailed side-by-side view for instance index (1-based) or instance_id")
+
+    # Forward placeholders for M4-M5
     sub.add_parser("eval", help="[M4] Run continuation evaluation with Judge Panel")
     sub.add_parser("improve", help="[M5] Run targeted optimization and training data export")
     sub.add_parser("gate", help="[M5] Run v1 vs v2 regression gate")
@@ -813,8 +1221,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_eval_efficiency(args)
     if args.command == "ui":
         return _cmd_ui(args)
+    if args.command == "build":
+        return _cmd_build(args)
+    if args.command == "inspect-benchmark":
+        return _cmd_inspect_benchmark(args)
     milestone_map = {
-        "build": "Milestone 3 (M3)",
         "eval": "Milestone 4 (M4)",
         "improve": "Milestone 5 (M5)",
         "gate": "Milestone 5 (M5)",

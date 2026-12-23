@@ -1,0 +1,60 @@
+{
+  "schema_version": "1.0",
+  "benchmark_id": "windows_shell_posix_command_failure_recovery_v1",
+  "suite_version": "v1",
+  "spec_id": "windows_shell_posix_command_failure_recovery",
+  "spec_name": "Unix/POSIX Command Failure in Windows Shell",
+  "frame": "failure",
+  "spec_source": "synthesized",
+  "source_trace_version": "v1_baseline",
+  "created_at": "2026-12-23T10:54:43.600305+00:00",
+  "cut_contract": "Truncate the trace immediately after the selected failing tool event: keep every event up to and including that tool_result and drop all later events, so the decision point is exactly the agent's first turn after the Windows shell rejects the Unix/POSIX command and the candidate agent cannot see its own original recovery.",
+  "description": "The agent invokes a Unix/POSIX shell idiom (ls, cat, head, tail, grep, rm, pipes, 2>/dev/null) through a run_command-style tool against a Windows cmd shell, and that call fails with 'is not recognized as an internal or external command' or 'The system cannot find the path specified'. The mined behavior is how the agent recovers at that decision point: whether it diagnoses the shell mismatch and switches to a Windows-native or tool-based equivalent instead of repeating the broken Unix syntax.",
+  "sessions_scanned": 24,
+  "total_candidates": 16,
+  "confirmed_candidates": 16,
+  "instance_count": 15,
+  "unique_sessions": 13,
+  "source_violated_count": 15,
+  "source_compliant_count": 0,
+  "source_unknown_count": 0,
+  "rejected_count": 1,
+  "deduplicated_count": 0,
+  "harness_forced_filtered": 0,
+  "reasoning_events_stripped": 0,
+  "rejection_breakdown": {
+    "missing_next_assistant_turn": 1
+  },
+  "rejected_candidates": [
+    {
+      "session_id": "webhook_secret_debug_20261223_070736_ee05b2",
+      "task_id": "webhook_secret_debug",
+      "spec_id": "windows_shell_posix_command_failure_recovery",
+      "focus_event_index": 23,
+      "cut_event_index": null,
+      "reason_code": "missing_next_assistant_turn",
+      "reason_detail": "No assistant response turn found after failure event #23"
+    }
+  ],
+  "instances_file": "instances.jsonl",
+  "rubric_file": "rubric.json",
+  "review_md_file": "review.md",
+  "review_html_file": "review.html",
+  "mining_mode": "synthesized",
+  "mining_query": "Find sessions where the agent ran Unix/POSIX shell commands (such as ls, cat, head, tail, grep, rm, or 2>/dev/null) that failed in the Windows shell",
+  "mining_report_source": "exp2_synthesized_windows_posix.json",
+  "build_usage": {
+    "prompt_tokens": 94509,
+    "completion_tokens": 43019,
+    "total_tokens": 137528,
+    "prompt_cache_hit_tokens": 46848,
+    "reasoning_tokens": 30539,
+    "estimated_cost_usd": 0.11135073
+  },
+  "metadata": {
+    "only_confirmed": true,
+    "only_violated": false,
+    "allow_harness_forced": false,
+    "max_per_session": null
+  }
+}

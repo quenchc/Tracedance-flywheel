@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from tracedance_flywheel.agent.recorder import load_traces_dir
+from tracedance_flywheel.benchmark.builder import list_benchmarks, load_benchmark
 from tracedance_flywheel.catalog.specs import get_catalog_specs, load_saved_specs
 from tracedance_flywheel.config import AppConfig
 from tracedance_flywheel.dashboard.telemetry import CycleStore
 from tracedance_flywheel.schema import (
+    BenchmarkManifest,
     CycleSnapshot,
     EfficiencyComparisonReport,
     MiningReport,
@@ -263,6 +265,121 @@ def load_mining_artifacts(config: AppConfig) -> dict[str, Any]:
     }
 
 
+def load_benchmark_artifacts(config: AppConfig) -> dict[str, Any]:
+    """Load all M3 versioned benchmarks and aggregate summary metrics for the dashboard."""
+    manifests = list_benchmarks(config.benchmarks_dir)
+    frame_counts: Counter[str] = Counter()
+    frame_instances: Counter[str] = Counter()
+    total_instances = 0
+    total_violated = 0
+    total_compliant = 0
+    total_rejected = 0
+    total_harness_filtered = 0
+    total_reasoning_stripped = 0
+    synthesized_benchmarks = 0
+
+    suites: list[dict[str, Any]] = []
+    for manifest in manifests:
+        bm_dir = config.benchmarks_dir / manifest.benchmark_id
+        try:
+            _m, rubric_data, instances = load_benchmark(bm_dir)
+        except Exception:
+            rubric_data, instances = {}, []
+
+        frame_counts[manifest.frame] += 1
+        frame_instances[manifest.frame] += manifest.instance_count
+        total_instances += manifest.instance_count
+        total_violated += manifest.source_violated_count
+        total_compliant += manifest.source_compliant_count
+        total_rejected += manifest.rejected_count
+        total_harness_filtered += manifest.harness_forced_filtered
+        total_reasoning_stripped += manifest.reasoning_events_stripped
+        if manifest.spec_source == "synthesized":
+            synthesized_benchmarks += 1
+
+        compact_instances = [
+            {
+                "instance_id": inst.instance_id,
+                "spec_id": inst.spec_id,
+                "frame": inst.frame,
+                "source_session_id": inst.source_session_id,
+                "source_task_id": inst.source_task_id,
+                "source_model": inst.source_model,
+                "focus_event_index": inst.metadata.get("focus_event_index", inst.cut_event_index),
+                "cut_event_index": inst.cut_event_index,
+                "prefix_message_count": len(inst.prefix_messages),
+                "tools_count": len(inst.tools),
+                "first_action_type": (inst.source_next_turn or {}).get("first_action_type", "text_only"),
+                "source_violated": inst.metadata.get("source_violated"),
+                "reasoning_events_stripped": inst.metadata.get("reasoning_events_stripped", 0),
+                "confirmation_reasoning": inst.metadata.get("confirmation_reasoning", ""),
+                "evidence_quote": inst.metadata.get("evidence_quote", ""),
+            }
+            for inst in instances
+        ]
+
+        suites.append(
+            {
+                "benchmark_id": manifest.benchmark_id,
+                "manifest": manifest.model_dump(),
+                "rubric": rubric_data.get("rubric", []),
+                "has_html_report": (bm_dir / manifest.review_html_file).is_file(),
+                "instances": compact_instances,
+            }
+        )
+
+    return {
+        "benchmarks_count": len(suites),
+        "synthesized_benchmarks_count": synthesized_benchmarks,
+        "total_instances": total_instances,
+        "total_violated": total_violated,
+        "total_compliant": total_compliant,
+        "total_rejected": total_rejected,
+        "total_harness_filtered": total_harness_filtered,
+        "total_reasoning_stripped": total_reasoning_stripped,
+        "frame_counts": dict(frame_counts),
+        "frame_instances": dict(frame_instances),
+        "suites": suites,
+    }
+
+
+def get_benchmark_detail(
+    config: AppConfig,
+    benchmark_id: str,
+) -> Optional[dict[str, Any]]:
+    """Load full manifest, rubric, and compact instances for one benchmark_id."""
+    bm_dir = config.benchmarks_dir / benchmark_id
+    if not bm_dir.is_dir() or not (bm_dir / "manifest.json").is_file():
+        return None
+    manifest, rubric_data, instances = load_benchmark(bm_dir)
+    return {
+        "manifest": manifest.model_dump(),
+        "rubric": rubric_data,
+        "has_html_report": (bm_dir / manifest.review_html_file).is_file(),
+        "instances": [inst.model_dump() for inst in instances],
+    }
+
+
+def get_benchmark_instance_detail(
+    config: AppConfig,
+    benchmark_id: str,
+    instance_id: str,
+) -> Optional[dict[str, Any]]:
+    """Load full side-by-side inspection payload for a single M3 BenchmarkInstance."""
+    bm_dir = config.benchmarks_dir / benchmark_id
+    if not bm_dir.is_dir() or not (bm_dir / "manifest.json").is_file():
+        return None
+    manifest, rubric_data, instances = load_benchmark(bm_dir)
+    target = next((inst for inst in instances if inst.instance_id == instance_id), None)
+    if target is None:
+        return None
+    return {
+        "manifest": manifest.model_dump(),
+        "rubric": rubric_data,
+        "instance": target.model_dump(),
+    }
+
+
 def build_cycle_snapshot_from_artifacts(
     config: AppConfig,
     *,
@@ -271,9 +388,10 @@ def build_cycle_snapshot_from_artifacts(
     run_mode: RunMode = "full",
     optimization_summary: str = "",
 ) -> CycleSnapshot:
-    """Aggregate current M1/M2 (and future M3-M5) artifacts into a CycleSnapshot."""
+    """Aggregate current M1/M2/M3 (and future M4-M5) artifacts into a CycleSnapshot."""
     trace_summary = summarize_trace_corpus(config, version=version)
     mining = load_mining_artifacts(config)
+    benchmarks = load_benchmark_artifacts(config)
 
     sessions = trace_summary["sessions"]
     task_ids = sorted({s["task_id"] for s in sessions})
@@ -298,11 +416,21 @@ def build_cycle_snapshot_from_artifacts(
 
     catalog_count = len(mining["catalog_specs"])
     synth_count = len(mining["synthesized_specs"])
+    version_bm_instances = sum(
+        s["manifest"]["instance_count"]
+        for s in benchmarks["suites"]
+        if s["manifest"].get("source_trace_version") == version
+    )
+    cumulative_bm_instances = benchmarks["total_instances"]
 
     summary_text = optimization_summary or (
         "M1/M2 Baseline: 24-task corpus + 6 catalog specs + 1 synthesized Windows POSIX spec"
-        if cycle_id == 1 and version == "v1_baseline"
-        else f"Cycle #{cycle_id} ({version}, {run_mode})"
+        if cycle_id == 1 and version == "v1_baseline" and cumulative_bm_instances == 0
+        else (
+            f"Cycle #{cycle_id} ({version}): {benchmarks['benchmarks_count']} benchmarks / {cumulative_bm_instances} instances"
+            if cumulative_bm_instances > 0
+            else f"Cycle #{cycle_id} ({version}, {run_mode})"
+        )
     )
 
     return CycleSnapshot(
@@ -321,12 +449,15 @@ def build_cycle_snapshot_from_artifacts(
         mining_runs_count=len(mining["mining_reports"]),
         confirmed_events_count=confirmed_events_total,
         anchor_yield_per_10k=anchor_yield,
+        benchmark_instances_count=version_bm_instances or cumulative_bm_instances,
+        cumulative_benchmark_instances=cumulative_bm_instances,
         gate_status="baseline" if cycle_id == 1 else "pending",
         optimization_summary=summary_text,
         total_usage=total_usage,
         metadata={
             "secret_audit_passed": trace_summary["secret_audit_passed"],
             "efficiency_runs_count": len(mining["efficiency_reports"]),
+            "benchmarks_count": benchmarks["benchmarks_count"],
         },
     )
 
@@ -381,9 +512,8 @@ def compute_flywheel_stages(
         )
     )
 
-    benchmarks_exist = config.benchmarks_dir.is_dir() and any(
-        p.name != ".gitkeep" for p in config.benchmarks_dir.iterdir()
-    )
+    benchmarks = load_benchmark_artifacts(config)
+    benchmarks_exist = benchmarks["benchmarks_count"] > 0
     evals_exist = config.eval_runs_dir.is_dir() and any(
         p.name != ".gitkeep" for p in config.eval_runs_dir.iterdir()
     )
@@ -416,8 +546,12 @@ def compute_flywheel_stages(
             "stage_key": "m3_build",
             "title": "M3 决策点造榜",
             "subtitle": "三帧截断 · 去思维链 Benchmark",
-            "status": "running" if "m3_build" in active else ("completed" if benchmarks_exist else "planned"),
-            "metric_label": "待 M3 接入" if not benchmarks_exist else "已生成 Benchmark",
+            "status": "running" if "m3_build" in active else ("completed" if benchmarks_exist else "ready"),
+            "metric_label": (
+                f"{benchmarks['benchmarks_count']} 个基准 · {benchmarks['total_instances']} 道考题"
+                if benchmarks_exist
+                else "就绪 · 可触发造榜"
+            ),
         },
         {
             "id": "m4",

@@ -12,20 +12,27 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from tracedance_flywheel.agent.runner import SYSTEM_PROMPT_V1_BASELINE, TaskRunner
 from tracedance_flywheel.agent.sandbox import load_task_specs
+from tracedance_flywheel.benchmark.builder import (
+    build_benchmark_from_mining_report,
+    build_benchmark_from_spec_or_query,
+)
 from tracedance_flywheel.catalog.specs import load_spec_by_id
 from tracedance_flywheel.config import AppConfig, load_config
 from tracedance_flywheel.dashboard.data_loader import (
     build_cycle_snapshot_from_artifacts,
     compute_flywheel_stages,
     ensure_initial_cycle,
+    get_benchmark_detail,
+    get_benchmark_instance_detail,
     get_trace_detail,
     list_trace_versions,
+    load_benchmark_artifacts,
     load_mining_artifacts,
     summarize_trace_corpus,
 )
@@ -43,6 +50,7 @@ from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
 from tracedance_flywheel.schema import (
     AgentProfile,
+    MiningReport,
     RunMode,
     SessionTrace,
     SynthesisIterationRecord,
@@ -78,6 +86,19 @@ class EfficiencyJobRequest(BaseModel):
     spec_id: str
     version: str = "v1_baseline"
     token_budget: int = Field(default=20000, ge=2000, le=200000)
+
+
+class BuildBenchmarkJobRequest(BaseModel):
+    spec_id: Optional[str] = None
+    from_report: Optional[str] = None
+    version: str = "v1_baseline"
+    suite_version: str = "v1"
+    benchmark_id: Optional[str] = None
+    skip_confirm: bool = False
+    only_violated: bool = False
+    allow_harness_forced: bool = False
+    max_per_session: Optional[int] = Field(default=None, ge=1, le=20)
+    max_confirm: Optional[int] = Field(default=16, ge=1, le=100)
 
 
 class RecordCycleRequest(BaseModel):
@@ -180,6 +201,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         cycles = [c.model_dump() for c in state.cycle_store.list_cycles()]
         trace_summary = summarize_trace_corpus(cfg, version=active_version)
         mining = load_mining_artifacts(cfg)
+        benchmarks = load_benchmark_artifacts(cfg)
         stages = compute_flywheel_stages(
             cfg,
             active_stages=state.active_stages,
@@ -207,6 +229,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             ],
             "traces": trace_summary,
             "mining": mining,
+            "benchmarks": benchmarks,
             "profiles": profiles,
             "recent_events": recent_events,
             "jobs": list(state.jobs.values())[-20:],
@@ -277,6 +300,38 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
     @app.get("/api/mining/reports")
     async def api_mining_reports() -> dict[str, Any]:
         return load_mining_artifacts(cfg)
+
+    @app.get("/api/benchmarks")
+    async def api_benchmarks() -> dict[str, Any]:
+        return load_benchmark_artifacts(cfg)
+
+    @app.get("/api/benchmarks/{benchmark_id}")
+    async def api_benchmark_detail(benchmark_id: str) -> dict[str, Any]:
+        detail = get_benchmark_detail(cfg, benchmark_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Benchmark not found: {benchmark_id}")
+        return detail
+
+    @app.get("/api/benchmarks/{benchmark_id}/instances/{instance_id}")
+    async def api_benchmark_instance_detail(
+        benchmark_id: str,
+        instance_id: str,
+    ) -> dict[str, Any]:
+        detail = get_benchmark_instance_detail(cfg, benchmark_id, instance_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Instance {instance_id!r} not found in benchmark {benchmark_id!r}",
+            )
+        return detail
+
+    @app.get("/api/benchmarks/{benchmark_id}/report", include_in_schema=False)
+    async def api_benchmark_html_report(benchmark_id: str) -> HTMLResponse:
+        bm_dir = cfg.benchmarks_dir / benchmark_id
+        html_path = bm_dir / "review.html"
+        if not html_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Review HTML report not found for {benchmark_id}")
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
     @app.get("/api/agents")
     async def api_agents() -> dict[str, Any]:
@@ -700,6 +755,154 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
             finally:
                 state.active_stages.discard("m2_efficiency")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/build")
+    async def api_job_build(req: BuildBenchmarkJobRequest) -> dict[str, Any]:
+        from tracedance_flywheel.agent.recorder import load_traces_dir
+
+        if not req.spec_id and not req.from_report:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either `spec_id` or `from_report` (mining report filename).",
+            )
+
+        traces = load_traces_dir(cfg.traces_dir / req.version)
+        if not traces:
+            raise HTTPException(status_code=404, detail=f"No traces found for version `{req.version}`")
+
+        report_path: Optional[Path] = None
+        if req.from_report:
+            candidate = cfg.mining_runs_dir / Path(req.from_report).name
+            if not candidate.is_file():
+                raise HTTPException(status_code=404, detail=f"Mining report not found: {req.from_report}")
+            report_path = candidate
+        else:
+            assert req.spec_id is not None
+            try:
+                load_spec_by_id(req.spec_id, specs_dir=cfg.specs_dir)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if not req.skip_confirm:
+                try:
+                    cfg.resolve_api_key(required=True)
+                except RuntimeError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = f"m3_{uuid.uuid4().hex[:8]}"
+        current_cycle = max(1, len(state.cycle_store.list_cycles()))
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m3_build",
+            "status": "running",
+            "version": req.version,
+            "spec_id": req.spec_id,
+            "from_report": req.from_report,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m3_build")
+            label = req.from_report or req.spec_id or "benchmark"
+            state.event_bus.emit(
+                stage="m3_build",
+                event_type="stage_start",
+                cycle_id=current_cycle,
+                version=req.version,
+                message=f"Starting M3 decision-point benchmark build ({label}) on `{req.version}`",
+                payload={"job_id": job_id, "spec_id": req.spec_id, "from_report": req.from_report},
+            )
+
+            def _on_prog(cur: int, tot: int, msg: str) -> None:
+                state.event_bus.emit(
+                    stage="m3_build",
+                    event_type="progress",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    current=cur,
+                    total=tot,
+                    message=msg,
+                    payload={"job_id": job_id},
+                )
+
+            try:
+                if report_path is not None:
+                    report = MiningReport.model_validate(
+                        json.loads(report_path.read_text(encoding="utf-8"))
+                    )
+                    manifest, _spec, _instances, _out_dir = build_benchmark_from_mining_report(
+                        report=report,
+                        traces=traces,
+                        benchmarks_dir=cfg.benchmarks_dir,
+                        source_trace_version=req.version,
+                        suite_version=req.suite_version,
+                        benchmark_id=req.benchmark_id,
+                        spec_id_filter=req.spec_id,
+                        only_confirmed=not req.skip_confirm,
+                        only_violated=req.only_violated,
+                        allow_harness_forced=req.allow_harness_forced,
+                        max_per_session=req.max_per_session,
+                        mining_report_source=report_path.name,
+                        on_instance_progress=_on_prog,
+                    )
+                else:
+                    async with DeepSeekClient(cfg) as client:
+                        manifest, _spec, _instances, _out_dir = await build_benchmark_from_spec_or_query(
+                            client,
+                            traces=traces,
+                            benchmarks_dir=cfg.benchmarks_dir,
+                            specs_dir=cfg.specs_dir,
+                            spec_id=req.spec_id,
+                            source_trace_version=req.version,
+                            suite_version=req.suite_version,
+                            benchmark_id=req.benchmark_id,
+                            skip_confirm=req.skip_confirm,
+                            only_violated=req.only_violated,
+                            allow_harness_forced=req.allow_harness_forced,
+                            max_per_session=req.max_per_session,
+                            max_confirm=req.max_confirm,
+                            on_instance_progress=_on_prog,
+                        )
+
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                job_rec["benchmark_id"] = manifest.benchmark_id
+                job_rec["instance_count"] = manifest.instance_count
+                state.event_bus.emit(
+                    stage="m3_build",
+                    event_type="stage_complete",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    usage=manifest.build_usage,
+                    message=(
+                        f"M3 benchmark `{manifest.benchmark_id}` built: {manifest.instance_count} instances "
+                        f"(violated={manifest.source_violated_count}, filtered={manifest.rejected_count})"
+                    ),
+                    payload={
+                        "job_id": job_id,
+                        "benchmark_id": manifest.benchmark_id,
+                        "instance_count": manifest.instance_count,
+                    },
+                )
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m3_build",
+                    event_type="stage_error",
+                    cycle_id=current_cycle,
+                    version=req.version,
+                    message=f"M3 benchmark build failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m3_build")
 
         state.spawn_task(_run())
         return {"job": job_rec}

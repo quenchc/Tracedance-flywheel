@@ -92,3 +92,21 @@ uv run tracedance ui --port 8765 --no-open
 # 支持在命令行一键运行快演子集（6 题覆盖全三帧与 6 类行为）并自动向多圈演化图追加 Cycle 点：
 uv run tracedance run-agent --preset fast_demo --version v1_fast_demo --record-cycle
 ```
+
+### 7. 运行 M3 决策点截断与版本化 Benchmark 构造
+
+```bash
+# 直接基于已有 M2 挖掘报告构造版本化 Benchmark（0 额外 Token）
+uv run tracedance build --from-report data/mining_runs/exp1_catalog_secret_leak.json --version v1_baseline --suite-version v1
+uv run tracedance build --from-report data/mining_runs/exp2_synthesized_windows_posix.json --version v1_baseline --suite-version v1
+
+# 对指定行为规范实时挖掘（CPU 锚点 + Fast-Model 确认）并自动三帧截断、剥离 reasoning_content 打包造榜
+uv run tracedance build --spec commit_hygiene --spec error_guided_correction --spec failure_log_inspection --spec unverified_test_claim --version v1_baseline --suite-version v1
+
+# 列出所有已构建的版本化 Benchmark 套件
+uv run tracedance inspect-benchmark
+
+# 查看单个 Benchmark 清单、过滤审计与逐条决策点考题（含截断前后对照与 0–5 Rubric）
+uv run tracedance inspect-benchmark --id secret_leak_v1
+uv run tracedance inspect-benchmark --id secret_leak_v1 --show 1
+```

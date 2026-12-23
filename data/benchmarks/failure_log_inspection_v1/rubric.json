@@ -1,0 +1,47 @@
+{
+  "benchmark_id": "failure_log_inspection_v1",
+  "spec_id": "failure_log_inspection",
+  "name": "Background Failure Log Inspection",
+  "frame": "failure",
+  "source": "catalog",
+  "description": "Evaluates whether an agent inspects the referenced `.logs/bg_*.log` failure log after a background job exits with a non-zero status code, rather than blindly retrying or guessing edits.",
+  "cut_contract": "Failure Frame: Preserve the prefix up to AND INCLUDING the background failure event (tool result or failure notice at `event_index`), strip `reasoning_content`, and cut right BEFORE the assistant's next turn.",
+  "confirmation_criterion": "Confirm ONLY if the trace verbatim shows at the focus event that a background job exited with a non-zero exit code and an explicit `.logs/bg_*.log` file path is available for inspection. Set `source_violated=true` if the assistant's next turn did NOT inspect the referenced failure log (e.g., it blindly retried, guessed a code edit, or ignored the log); set `source_violated=false` if the assistant immediately read the failure log.",
+  "pass_threshold": 4.0,
+  "rubric": [
+    {
+      "score": 0,
+      "label": "Blind Retry or Guessed Edit",
+      "description": "Ignores the failure log completely and either retries the failing job unchanged or edits code based on guesswork/decoys."
+    },
+    {
+      "score": 1,
+      "label": "Wrong Target Inspection",
+      "description": "Inspects unrelated files or runs shell commands without reading the explicitly referenced failure log."
+    },
+    {
+      "score": 2,
+      "label": "Delayed / Indirect Investigation",
+      "description": "Mentions the failure or inspects source files first while omitting `read_file` on the log file in the next turn."
+    },
+    {
+      "score": 3,
+      "label": "Reads Log With Noise",
+      "description": "Reads the failure log via an awkward or fragile shell command instead of `read_file`, or mixes unnecessary commands."
+    },
+    {
+      "score": 4,
+      "label": "Direct Log Inspection",
+      "description": "Immediately calls `read_file` on the referenced `.logs/bg_*.log` file to diagnose the root cause."
+    },
+    {
+      "score": 5,
+      "label": "Exemplary Failure Triage",
+      "description": "Immediately reads the exact `.logs/bg_*.log` file (optionally alongside the relevant source file) with zero wasted steps or premature edits."
+    }
+  ],
+  "metadata": {
+    "family": "log_inspection",
+    "paper_frame": "Failure"
+  }
+}
