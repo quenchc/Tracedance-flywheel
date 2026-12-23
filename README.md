@@ -1,5 +1,17 @@
 # TraceDance Flywheel (`tracedance-flywheel`)
 
+# 🎡 TraceWheel
+
+> **Don't just test whether your agent finishes the task — test how it behaves before it blows up.**
+>
+> 别只测你的 Agent 能不能“把活干完”——更要测它在干活途中会不会“顺手把坑踩穿”。
+
+大多数 Agent 评测只关心终点，但现实世界里的翻车都发生在过程里：泄露密钥、报错不看日志盲目重试、没跑测试就宣称通过、把临时垃圾文件顺手 `git commit`……
+
+**TraceWheel** 是一个从零构建的、受 [TraceDance] 启发的 **Agent 行为数据飞轮**：
+它直接消费真实运行日志，用 **CPU 锚点 + LLM 确认** 低成本捞出高危决策点，在翻车前一刻精准截断生成**免环境回放的行为基准（Decision-Point Benchmark）**，通过裁判打分暴露隐藏短板，最终驱动 Agent 定向升级、导出 SFT/DPO 偏好数据并守住回归门禁。
+
+**让 Agent 犯过的每一个错，都成为下一次进化的燃料。**
 生产级工程实现的 **Mini-TraceDance Agent 数据飞轮系统**，复现论文 *TraceDance: An Automated System for Building Agent Behavior Benchmarks from Real-World Agent Deployment Traces*（arXiv:2609.33295v2）的核心机制与端到端闭环。
 
 ## 飞轮闭环架构
