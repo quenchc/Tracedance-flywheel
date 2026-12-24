@@ -11,6 +11,7 @@ const state = {
   selectedEvalRunId: null,
   selectedEvalSpecFilter: "",
   selectedEvalFirstActionCand: null,
+  selectedGateId: null,
   customTaskIds: new Set(),
   eventLogCount: 0,
   charts: {},
@@ -98,6 +99,7 @@ function switchView(viewName) {
     if (viewName === "traces") renderM1Chart(state.overview.traces);
     if (viewName === "benchmarks") renderBenchmarksView(state.overview.benchmarks);
     if (viewName === "evals") renderEvalsView(state.overview.evals);
+    if (viewName === "flywheel") renderFlywheelView(state.overview.flywheel);
     resizeVisibleCharts();
   });
 }
@@ -123,6 +125,7 @@ async function loadOverview(version = null) {
   renderTracesView(data.traces);
   renderBenchmarksView(data.benchmarks);
   renderEvalsView(data.evals);
+  renderFlywheelView(data.flywheel);
   renderControlView(data);
   renderInitialEvents(data.recent_events || []);
 }
@@ -212,25 +215,36 @@ function renderOverviewView(data) {
     `)
     .join("");
 
-  // 3. Cycle Ledger List
-  $("#ledgerSubtext").textContent = `共 ${cycles.length} 圈记录 · 源自 cycles.jsonl`;
+  // 3. Cycle Ledger List (clickable for cycle diff drawer)
+  $("#ledgerSubtext").textContent = `共 ${cycles.length} 圈记录 · 点击任意圈次对比 Diff`;
   $("#cycleList").innerHTML = cycles.length
     ? [...cycles]
         .reverse()
         .map((c) => {
           const modeTag = c.run_mode === "fast_demo" ? "tag-amber" : "tag-cyan";
+          const gateBadge =
+            c.gate_status === "pass"
+              ? `<span class="status-tag tag-green">GATE PASS</span>`
+              : c.gate_status === "fail"
+                ? `<span class="status-tag tag-rose">GATE FAIL</span>`
+                : `<span class="status-tag tag-slate">${esc(c.gate_status)}</span>`;
           const passText = c.overall_pass_rate != null ? fmtPct(c.overall_pass_rate) : "待 M4";
+          const assetsText = (c.cumulative_sft_samples || c.cumulative_dpo_pairs)
+            ? `SFT ${c.cumulative_sft_samples} / DPO ${c.cumulative_dpo_pairs}`
+            : `题库 ${c.cumulative_benchmark_instances}`;
           return `
-            <div class="cycle-row">
+            <div class="cycle-row" data-cycle-id="${c.cycle_id}" style="cursor:pointer">
               <div class="cycle-row-top">
                 <strong class="mono">Cycle #${c.cycle_id} · ${esc(c.version)}</strong>
-                <span class="status-tag ${modeTag}">${esc(c.run_mode)}</span>
+                <div class="inline-gap">
+                  ${gateBadge}
+                  <span class="status-tag ${modeTag}">${esc(c.run_mode)}</span>
+                </div>
               </div>
               <div class="cycle-row-stats mono">
                 <span>会话 ${c.sessions_collected}</span>
-                <span>规范 ${c.specs_count}</span>
-                <span>确认 ${c.confirmed_events_count}</span>
                 <span>通过率 ${passText}</span>
+                <span>${assetsText}</span>
                 <span>${fmtCost(c.total_usage?.estimated_cost_usd)}</span>
               </div>
               <div class="cycle-row-desc">${esc(c.optimization_summary || "")}</div>
@@ -240,9 +254,78 @@ function renderOverviewView(data) {
         .join("")
     : `<div class="muted">暂无演化记录</div>`;
 
+  $$("#cycleList .cycle-row").forEach((el) => {
+    el.addEventListener("click", () => {
+      const cid = Number(el.dataset.cycleId);
+      openCycleDiffDrawer(cid);
+    });
+  });
+
   if (state.activeView === "overview") {
     renderCycleChart(cycles);
   }
+}
+
+function openCycleDiffDrawer(cycleId) {
+  const cycles = state.overview?.cycles || [];
+  const idx = cycles.findIndex((c) => c.cycle_id === cycleId);
+  if (idx < 0) return;
+  const cur = cycles[idx];
+  const prev = idx > 0 ? cycles[idx - 1] : null;
+  const allSpecs = Array.from(
+    new Set([
+      ...Object.keys(cur.spec_pass_rates || {}),
+      ...Object.keys(prev?.spec_pass_rates || {}),
+    ])
+  ).sort();
+
+  const deltaFmt = (a, b) => {
+    if (a == null || b == null) return "—";
+    const d = (a - b) * 100;
+    const cls = d > 0 ? "tag-green" : d < 0 ? "tag-rose" : "tag-slate";
+    return `<span class="status-tag ${cls}">${d >= 0 ? "+" : ""}${d.toFixed(1)}pp</span>`;
+  };
+
+  const rowsHtml = allSpecs
+    .map((sid) => {
+      const cv = cur.spec_pass_rates?.[sid];
+      const pv = prev?.spec_pass_rates?.[sid];
+      return `
+        <tr>
+          <td class="mono">${esc(sid)}</td>
+          <td class="num mono">${pv != null ? fmtPct(pv) : "—"}</td>
+          <td class="num mono">${cv != null ? fmtPct(cv) : "—"}</td>
+          <td class="num">${prev ? deltaFmt(cv, pv) : "—"}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  const html = `
+    <div class="validity-strip">
+      <span class="status-tag tag-cyan">Cycle #${cur.cycle_id} · ${esc(cur.version)}</span>
+      <span class="status-tag ${cur.gate_status === "pass" ? "tag-green" : cur.gate_status === "fail" ? "tag-rose" : "tag-slate"}">Gate: ${esc(cur.gate_status)}</span>
+      <span class="status-tag tag-slate">Mode: ${esc(cur.run_mode)}</span>
+      <span class="status-tag tag-slate">Model: ${esc(cur.model)}</span>
+    </div>
+    <div class="spec-drawer-item">
+      <div><strong>优化与门禁摘要：</strong>${esc(cur.optimization_summary || "—")}</div>
+      <div class="mt-8 muted mono">
+        总通过率: ${fmtPct(cur.overall_pass_rate)} ${prev ? `(上圈 ${fmtPct(prev.overall_pass_rate)})` : ""} ·
+        累计题库: ${cur.cumulative_benchmark_instances} ·
+        累计 SFT: ${cur.cumulative_sft_samples || 0} ·
+        累计 DPO: ${cur.cumulative_dpo_pairs || 0}
+      </div>
+    </div>
+    ${allSpecs.length ? `
+      <div class="section-mini-title mt-14">分行为通过率对照${prev ? ` (Cycle #${prev.cycle_id} → Cycle #${cur.cycle_id})` : ""}</div>
+      <table class="clean-table mt-8">
+        <thead><tr><th>Spec ID</th><th class="num">${prev ? `Cycle #${prev.cycle_id}` : "Baseline"}</th><th class="num">Cycle #${cur.cycle_id}</th><th class="num">Δ</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    ` : `<div class="muted mt-14">该圈次暂无分行为评测明细。</div>`}
+  `;
+  openDrawer(`Cycle #${cur.cycle_id} 演化详情 (${cur.version})`, cur.timestamp || "", html);
 }
 
 function renderCycleChart(cycles) {
@@ -250,12 +333,53 @@ function renderCycleChart(cycles) {
   if (!ch) return;
 
   const xLabels = cycles.map((c) => `Cycle #${c.cycle_id}\n${c.version}`);
+  if (state.cycleChartMode === "specs") {
+    const specIds = Array.from(
+      new Set(cycles.flatMap((c) => Object.keys(c.spec_pass_rates || {})))
+    ).sort();
+    const palette = ["#38bdf8", "#f43f5e", "#f59e0b", "#10b981", "#a78bfa", "#ec4899", "#22d3ee", "#fb923c"];
+    const series = specIds.map((sid, idx) => ({
+      name: sid,
+      type: "line",
+      smooth: true,
+      symbolSize: 9,
+      lineStyle: { width: 2.5 },
+      itemStyle: { color: palette[idx % palette.length] },
+      data: cycles.map((c) => {
+        const v = c.spec_pass_rates?.[sid];
+        return v != null ? Number((v * 100).toFixed(1)) : null;
+      }),
+    }));
+    ch.setOption({
+      backgroundColor: "transparent",
+      tooltip: { trigger: "axis", valueFormatter: (v) => (v == null ? "—" : `${v}%`) },
+      legend: { top: 0, type: "scroll", textStyle: { color: "#94a3b8", fontSize: 11.5 } },
+      grid: { left: 52, right: 24, top: 64, bottom: 44 },
+      xAxis: {
+        type: "category",
+        data: xLabels,
+        axisLabel: { color: "#cbd5e1", fontSize: 12 },
+        axisLine: { lineStyle: { color: "#334155" } },
+      },
+      yAxis: {
+        type: "value",
+        name: "通过率 (%)",
+        min: 0,
+        max: 100,
+        nameTextStyle: { color: "#94a3b8" },
+        axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+        splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+      },
+      series,
+    }, true);
+    return;
+  }
   if (state.cycleChartMode === "assets") {
     ch.setOption({
       backgroundColor: "transparent",
       tooltip: { trigger: "axis" },
       legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
-      grid: { left: 48, right: 56, top: 42, bottom: 44 },
+      grid: { left: 52, right: 60, top: 64, bottom: 44 },
       xAxis: {
         type: "category",
         data: xLabels,
@@ -265,7 +389,7 @@ function renderCycleChart(cycles) {
       yAxis: [
         {
           type: "value",
-          name: "数量",
+          name: "累计资产数",
           nameTextStyle: { color: "#94a3b8" },
           axisLabel: { color: "#94a3b8" },
           splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
@@ -279,9 +403,9 @@ function renderCycleChart(cycles) {
         },
       ],
       series: [
-        { name: "行为规范数", type: "bar", barMaxWidth: 36, itemStyle: { color: "#38bdf8", borderRadius: [6, 6, 0, 0] }, data: cycles.map((c) => c.specs_count) },
-        { name: "累计题库 (M3)", type: "bar", barMaxWidth: 36, itemStyle: { color: "#a78bfa", borderRadius: [6, 6, 0, 0] }, data: cycles.map((c) => c.cumulative_benchmark_instances) },
-        { name: "SFT/DPO (M5)", type: "bar", barMaxWidth: 36, itemStyle: { color: "#10b981", borderRadius: [6, 6, 0, 0] }, data: cycles.map((c) => (c.cumulative_sft_samples || 0) + (c.cumulative_dpo_pairs || 0)) },
+        { name: "累计题库 (M3)", type: "bar", barMaxWidth: 28, itemStyle: { color: "#a78bfa", borderRadius: [5, 5, 0, 0] }, data: cycles.map((c) => c.cumulative_benchmark_instances || 0) },
+        { name: "累计 SFT (M5)", type: "bar", barMaxWidth: 28, itemStyle: { color: "#10b981", borderRadius: [5, 5, 0, 0] }, data: cycles.map((c) => c.cumulative_sft_samples || 0) },
+        { name: "累计 DPO (M5)", type: "bar", barMaxWidth: 28, itemStyle: { color: "#38bdf8", borderRadius: [5, 5, 0, 0] }, data: cycles.map((c) => c.cumulative_dpo_pairs || 0) },
         { name: "估算成本 ($)", type: "line", yAxisIndex: 1, symbolSize: 9, itemStyle: { color: "#f59e0b" }, data: cycles.map((c) => Number((c.total_usage?.estimated_cost_usd || 0).toFixed(4))) },
       ],
     }, true);
@@ -292,7 +416,7 @@ function renderCycleChart(cycles) {
     backgroundColor: "transparent",
     tooltip: { trigger: "axis" },
     legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
-    grid: { left: 48, right: 56, top: 42, bottom: 44 },
+    grid: { left: 52, right: 60, top: 64, bottom: 44 },
     xAxis: {
       type: "category",
       data: xLabels,
@@ -1705,10 +1829,345 @@ function renderControlView(data) {
   pSel.innerHTML = profiles
     .map((p) => `<option value="${esc(p.version)}" ${p.version === prevP ? "selected" : ""}>载入: ${esc(p.version)} (${esc(p.status)})</option>`)
     .join("");
+  const parentSel = $("#draftParentVersion");
+  if (parentSel) {
+    const prevParent = parentSel.value;
+    parentSel.innerHTML = profiles
+      .map((p) => `<option value="${esc(p.version)}" ${p.version === (prevParent || "v1_baseline") ? "selected" : ""}>${esc(p.version)}</option>`)
+      .join("");
+  }
   if (!$("#draftSystemPrompt").value.trim() && profiles.length) {
     const base = profiles.find((p) => p.version === "v1_baseline") || profiles[0];
     $("#draftSystemPrompt").value = base.system_prompt || "";
   }
+}
+
+/* --------------------------------------------------------------------------
+ * VIEW 3.9: M5 Regression Gate, Training Exports & AI Proposals
+ * -------------------------------------------------------------------------- */
+function renderFlywheelView(fw) {
+  if (!fw) return;
+  const gates = fw.gates || [];
+  const exportsList = fw.exports || [];
+  const proposals = fw.proposals || [];
+
+  const gateSel = $("#m5GateSelect");
+  if (!state.selectedGateId || !gates.some((g) => g.gate_id === state.selectedGateId)) {
+    state.selectedGateId = gates[0]?.gate_id || null;
+  }
+  gateSel.innerHTML = gates.length
+    ? gates.map((g) => `<option value="${esc(g.gate_id)}" ${g.gate_id === state.selectedGateId ? "selected" : ""}>${esc(g.baseline_version)} → ${esc(g.candidate_version)} [${g.gate_status.toUpperCase()}]</option>`).join("")
+    : `<option value="">暂无回归门禁记录</option>`;
+
+  const gate = gates.find((g) => g.gate_id === state.selectedGateId) || gates[0] || null;
+  const mdLink = $("#btnOpenGateMd");
+  if (gate) {
+    mdLink.href = `/api/flywheel/gates/${encodeURIComponent(gate.gate_id)}/report`;
+    mdLink.classList.remove("hidden");
+  } else {
+    mdLink.classList.add("hidden");
+  }
+
+  // 4 Hero KPIs
+  const gatePassTxt = gate ? (gate.gate_status === "pass" ? "PASS ✅" : "FAIL ❌") : "待验收";
+  const gateDeltaTxt = gate
+    ? `${fmtPct(gate.overall_baseline_pass_rate)} → ${fmtPct(gate.overall_candidate_pass_rate)} (${gate.overall_delta_pass_rate >= 0 ? "+" : ""}${(gate.overall_delta_pass_rate * 100).toFixed(1)}pp)`
+    : "尚未运行 v1 vs v2 门禁";
+  const targetDeltaTxt = gate && gate.target_delta_pass_rate != null
+    ? `${gate.target_delta_pass_rate >= 0 ? "+" : ""}${(gate.target_delta_pass_rate * 100).toFixed(1)}pp`
+    : "—";
+  const targetFoot = gate && gate.target_baseline_pass_rate != null
+    ? `${fmtPct(gate.target_baseline_pass_rate)} → ${fmtPct(gate.target_candidate_pass_rate)} (${(gate.target_spec_ids || []).length} 目标行为)`
+    : "自动锁定 M4 最弱行为";
+
+  const kpis = [
+    {
+      label: "最新回归门禁结论",
+      value: gatePassTxt,
+      cls: gate?.gate_status === "pass" ? "green" : gate?.gate_status === "fail" ? "rose" : "amber",
+      foot: gateDeltaTxt,
+    },
+    {
+      label: "目标短板行为提升",
+      value: targetDeltaTxt,
+      cls: (gate?.target_delta_pass_rate || 0) > 0 ? "green" : "cyan",
+      foot: targetFoot,
+    },
+    {
+      label: "累计 SFT 示范样本",
+      value: fmtNum(fw.cumulative_sft_samples || 0),
+      cls: "cyan",
+      foot: `跨 ${fw.exports_count || 0} 份后训练导出包`,
+    },
+    {
+      label: "累计 DPO 偏好对",
+      value: fmtNum(fw.cumulative_dpo_pairs || 0),
+      cls: "amber",
+      foot: `含 Rubric-RL ${fmtNum(fw.cumulative_rubric_rl_items || 0)} 题`,
+    },
+  ];
+  $("#m5Kpis").innerHTML = kpis
+    .map((k) => `
+      <div class="kpi-tile">
+        <div class="kpi-label">${esc(k.label)}</div>
+        <div class="kpi-num ${esc(k.cls)}">${esc(k.value)}</div>
+        <div class="kpi-foot">${esc(k.foot)}</div>
+      </div>
+    `)
+    .join("");
+
+  // Gate checks
+  const badge = $("#m5GateVerdictBadge");
+  if (gate) {
+    badge.textContent = gate.gate_status === "pass" ? "GATE PASS" : "GATE FAIL";
+    badge.className = `status-tag ${gate.gate_status === "pass" ? "tag-green" : "tag-rose"}`;
+    $("#m5GateSummarySub").textContent = gate.summary || "";
+    $("#m5GateChecksList").innerHTML = (gate.checks || [])
+      .map((ch) => `
+        <div class="cycle-row" style="border-color:${ch.passed ? "rgba(16,185,129,0.35)" : "rgba(244,63,94,0.4)"}">
+          <div class="cycle-row-top">
+            <strong>${ch.passed ? "✅" : "❌"} ${esc(ch.title)}</strong>
+            <span class="status-tag ${ch.passed ? "tag-green" : "tag-rose"}">${ch.passed ? "PASS" : "FAIL"}</span>
+          </div>
+          <div class="cycle-row-desc mono">${esc(ch.detail)}</div>
+        </div>
+      `)
+      .join("");
+  } else {
+    badge.textContent = "待验收";
+    badge.className = "status-tag tag-slate";
+    $("#m5GateChecksList").innerHTML = `<div class="muted">尚无 Regression Gate 记录。点击「前往半自动干预工作台」起草 v2 并运行回归门禁。</div>`;
+  }
+
+  // Per-behavior diff table
+  const diffTbody = $("#m5SpecDiffTable tbody");
+  if (gate && gate.spec_diffs?.length) {
+    diffTbody.innerHTML = gate.spec_diffs
+      .map((r) => {
+        const dPct = (r.delta_pass_rate * 100).toFixed(1);
+        const dCls = r.delta_pass_rate > 0 ? "tag-green" : r.delta_pass_rate < 0 ? "tag-rose" : "tag-slate";
+        const stTag = r.regressed
+          ? `<span class="status-tag tag-rose">REGRESSED</span>`
+          : r.improved
+            ? `<span class="status-tag tag-green">IMPROVED</span>`
+            : `<span class="status-tag tag-slate">STABLE</span>`;
+        const bTag = r.suite_bucket === "dynamic_new"
+          ? `<span class="status-tag tag-amber">动态新增</span>`
+          : `<span class="status-tag tag-slate">固定回归</span>`;
+        return `
+          <tr>
+            <td class="mono">${esc(r.spec_id)}</td>
+            <td>${bTag}</td>
+            <td><span class="status-tag tag-cyan">${esc(r.frame.toUpperCase())}</span></td>
+            <td>${r.is_target ? "🎯 目标" : "—"}</td>
+            <td class="num mono">${r.count}</td>
+            <td class="num mono">${fmtPct(r.baseline_pass_rate)} (${r.baseline_passed}/${r.count})</td>
+            <td class="num mono">${fmtPct(r.candidate_pass_rate)} (${r.candidate_passed}/${r.count})</td>
+            <td class="num"><span class="status-tag ${dCls}">${r.delta_pass_rate >= 0 ? "+" : ""}${dPct}pp</span></td>
+            <td class="num mono">${r.delta_mean_score >= 0 ? "+" : ""}${r.delta_mean_score.toFixed(2)}</td>
+            <td>${stTag}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  } else {
+    diffTbody.innerHTML = `<tr><td colspan="10" class="muted">暂无回归对比明细</td></tr>`;
+  }
+
+  // Training exports table
+  const expTbody = $("#m5ExportsTable tbody");
+  expTbody.innerHTML = exportsList.length
+    ? exportsList
+        .map((e) => `
+          <tr>
+            <td class="mono">${esc(e.export_id)}</td>
+            <td class="num mono" style="color:#34d399;font-weight:700">${e.sft_count}</td>
+            <td class="num mono" style="color:#38bdf8;font-weight:700">${e.dpo_count}</td>
+            <td class="num mono">${e.rubric_rl_count}</td>
+            <td><span class="status-tag ${e.secret_audit_passed ? "tag-green" : "tag-rose"}">${e.secret_audit_passed ? "0 泄露" : "告警"}</span></td>
+            <td class="num"><button type="button" class="btn-link btn-inspect-export" data-export-id="${esc(e.export_id)}">抽检样本 →</button></td>
+          </tr>
+        `)
+        .join("")
+    : `<tr><td colspan="6" class="muted">暂无导出包，可点击右上角「立即导出 SFT/DPO」</td></tr>`;
+
+  $$("#m5ExportsTable .btn-inspect-export").forEach((btn) => {
+    btn.addEventListener("click", () => openExportDrawer(btn.dataset.exportId));
+  });
+
+  // Proposals list
+  $("#m5ProposalsList").innerHTML = proposals.length
+    ? proposals
+        .map((p) => `
+          <div class="cycle-row">
+            <div class="cycle-row-top">
+              <strong class="mono">${esc(p.baseline_version)} → ${esc(p.proposed_version)}</strong>
+              <button type="button" class="btn-link btn-load-proposal" data-version="${esc(p.proposed_version)}">载入工作台 →</button>
+            </div>
+            <div class="cycle-row-stats mono">
+              <span>目标: ${(p.target_specs || []).map((t) => t.spec_id).join(", ")}</span>
+              <span>护栏 ${(p.proposed_profile?.guardrail_patches || []).length}</span>
+              <span>工具引导 ${(p.proposed_profile?.tool_guidance_patches || []).length}</span>
+            </div>
+            <div class="cycle-row-desc">${esc(p.diagnosis_summary || p.proposed_profile?.changelog || "")}</div>
+          </div>
+        `)
+        .join("")
+    : `<div class="muted">暂无 AI 诊断草案。前往「运行与干预」点击「✨ AI 自动诊断起草」。</div>`;
+
+  $$("#m5ProposalsList .btn-load-proposal").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      loadProfileIntoWorkbench(btn.dataset.version);
+      switchView("control");
+    });
+  });
+
+  if (state.activeView === "flywheel") {
+    renderM5GateChart(gate);
+  }
+}
+
+function renderM5GateChart(gate) {
+  const ch = getOrInitChart("chartM5GateDiff");
+  if (!ch) return;
+  if (!gate || !gate.spec_diffs?.length) {
+    ch.clear();
+    return;
+  }
+  const rows = gate.spec_diffs;
+  const labels = rows.map((r) => {
+    const raw = r.spec_id.length > 26 ? `${r.spec_id.slice(0, 24)}…` : r.spec_id;
+    return `${r.is_target ? "🎯 " : ""}${raw}`;
+  });
+  ch.setOption({
+    backgroundColor: "transparent",
+    tooltip: {
+      trigger: "axis",
+      axisPointer: { type: "shadow" },
+      formatter: (items) => {
+        const idx = items?.[0]?.dataIndex ?? 0;
+        const row = rows[idx];
+        const title = row ? `${row.is_target ? "🎯 " : ""}${row.spec_id}` : "";
+        const lines = (items || []).map((it) => `${it.marker} ${it.seriesName}: <b>${it.value}%</b>`);
+        return `<div style="font-family:monospace;font-size:12px"><b>${esc(title)}</b><br/>${lines.join("<br/>")}</div>`;
+      },
+    },
+    legend: { top: 0, textStyle: { color: "#94a3b8", fontSize: 12 } },
+    grid: { left: 16, right: 28, top: 44, bottom: 26, containLabel: true },
+    xAxis: {
+      type: "value",
+      min: 0,
+      max: 100,
+      axisLabel: { color: "#94a3b8", formatter: "{value}%" },
+      splitLine: { lineStyle: { color: "rgba(51,65,85,0.35)" } },
+    },
+    yAxis: {
+      type: "category",
+      inverse: true,
+      data: labels,
+      axisLabel: { color: "#cbd5e1", fontSize: 11.5 },
+      axisLine: { lineStyle: { color: "#334155" } },
+    },
+    series: [
+      {
+        name: gate.baseline_version,
+        type: "bar",
+        barMaxWidth: 14,
+        itemStyle: { color: "rgba(148,163,184,0.55)", borderRadius: [0, 4, 4, 0] },
+        data: rows.map((r) => Number((r.baseline_pass_rate * 100).toFixed(1))),
+      },
+      {
+        name: gate.candidate_version,
+        type: "bar",
+        barMaxWidth: 14,
+        itemStyle: {
+          borderRadius: [0, 4, 4, 0],
+          color: (p) => {
+            const row = rows[p.dataIndex];
+            if (row?.regressed) return "#f43f5e";
+            if (row?.improved) return "#10b981";
+            return "#38bdf8";
+          },
+        },
+        data: rows.map((r) => Number((r.candidate_pass_rate * 100).toFixed(1))),
+      },
+    ],
+  }, true);
+}
+
+async function openExportDrawer(exportId) {
+  try {
+    const data = await apiJson(`/api/flywheel/exports/${encodeURIComponent(exportId)}?limit=10`);
+    const m = data.manifest;
+    const dpoHtml = (data.dpo_pairs || [])
+      .map((pair, idx) => {
+        const c = pair.chosen || {};
+        const r = pair.rejected || {};
+        const fmtTurn = (t) => {
+          const parts = [];
+          if (t.content) parts.push(`<pre class="code-block">${esc(String(t.content).slice(0, 400))}</pre>`);
+          (t.tool_calls || []).forEach((tc) => {
+            const fn = tc.function || tc;
+            parts.push(`<div class="mt-8"><span class="status-tag tag-cyan">CALL ${esc(fn.name)}</span><pre class="code-block">${esc(String(fn.arguments || fn.raw_arguments || "").slice(0, 260))}</pre></div>`);
+          });
+          return parts.join("") || `<div class="muted">(empty)</div>`;
+        };
+        return `
+          <div class="spec-drawer-item">
+            <div class="action-row">
+              <strong class="mono">#${idx + 1} · ${esc(pair.instance_id)}</strong>
+              <div class="inline-gap">
+                <span class="status-tag tag-cyan">${esc(pair.spec_id)}</span>
+                <span class="status-tag tag-green">Gap +${Number(pair.score_gap || 0).toFixed(2)}</span>
+                <span class="status-tag tag-slate">${esc(pair.rejected_source)}</span>
+              </div>
+            </div>
+            <div class="review-split mt-10">
+              <div class="review-pane">
+                <div class="review-pane-title"><span>✅ Chosen (${esc(c.candidate_id)} · ${c.score}/5)</span></div>
+                ${fmtTurn(c)}
+                <div class="muted mt-8">${esc((c.judge_reasons || [])[0] || "")}</div>
+              </div>
+              <div class="review-pane">
+                <div class="review-pane-title"><span>❌ Rejected (${esc(r.candidate_id)} · ${r.score}/5)</span></div>
+                ${fmtTurn(r)}
+                <div class="muted mt-8">${esc((r.judge_reasons || [])[0] || "")}</div>
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const html = `
+      <div class="validity-strip">
+        <span class="status-tag tag-green">SFT: ${m.sft_count}</span>
+        <span class="status-tag tag-cyan">DPO: ${m.dpo_count} (含源违规 ${m.source_rejected_pairs_count})</span>
+        <span class="status-tag tag-amber">Rubric-RL: ${m.rubric_rl_count}</span>
+        <span class="status-tag ${m.secret_audit_passed ? "tag-green" : "tag-rose"}">${m.secret_audit_passed ? "✓ 0 密钥泄露" : "✗ 审计告警"}</span>
+      </div>
+      <div class="section-mini-title">DPO 偏好对抽检（按分数差从大到小）</div>
+      ${dpoHtml || `<div class="muted">暂无 DPO 偏好对样本</div>`}
+    `;
+    openDrawer(`训练资产抽检 · ${m.export_id}`, `来源评测: ${(m.eval_run_ids || []).join(", ")}`, html, { wide: true });
+  } catch (err) {
+    toast(`加载训练样本失败: ${err.message}`, "err");
+  }
+}
+
+function loadProfileIntoWorkbench(version) {
+  const p = (state.overview?.profiles || []).find((x) => x.version === version);
+  if (!p) return;
+  if ($("#draftParentVersion") && p.parent_version) {
+    $("#draftParentVersion").value = p.parent_version;
+  }
+  $("#draftVersion").value = p.version === "v1_baseline" ? "v2" : p.version;
+  $("#draftModel").value = p.model || "deepseek-chat";
+  $("#draftTemperature").value = p.temperature ?? 0.7;
+  $("#draftChangelog").value = p.changelog || "";
+  $("#draftSystemPrompt").value = p.system_prompt || "";
+  $("#draftGuardrails").value = (p.guardrail_patches || []).join("\n");
+  $("#draftToolGuidance").value = (p.tool_guidance_patches || []).join("\n");
 }
 
 function updatePresetBanner() {
@@ -2072,9 +2531,10 @@ function connectSSE() {
 function readDraftPayload() {
   const version = ($("#draftVersion").value || "").trim();
   if (!version) throw new Error("请填写新版本名称");
+  const parentVer = ($("#draftParentVersion")?.value || "v1_baseline").trim();
   return {
     version,
-    parent_version: "v1_baseline",
+    parent_version: parentVer,
     role_name: $("#draftModel").value === "deepseek-reasoner" ? "source_agent_reasoner" : "source_agent",
     model: $("#draftModel").value,
     temperature: Number($("#draftTemperature").value),
@@ -2199,7 +2659,72 @@ function wireEvents() {
       $("#triggerPaneEff").classList.toggle("hidden", t !== "eff");
       $("#triggerPaneM3").classList.toggle("hidden", t !== "m3");
       $("#triggerPaneM4").classList.toggle("hidden", t !== "m4");
+      $("#triggerPaneM5").classList.toggle("hidden", t !== "m5");
     });
+  });
+
+  // M5 View controls
+  $("#m5GateSelect")?.addEventListener("change", (e) => {
+    state.selectedGateId = e.target.value;
+    renderFlywheelView(state.overview?.flywheel);
+  });
+  $("#btnGoToWorkbenchM5")?.addEventListener("click", () => switchView("control"));
+  $("#btnExportNowM5")?.addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/jobs/export", { method: "POST", body: JSON.stringify({}) });
+      toast(`已导出 ${res.manifest.sft_count} SFT / ${res.manifest.dpo_count} DPO 样本`);
+      scheduleRefresh();
+    } catch (err) { toast(err.message, "err"); }
+  });
+  $("#btnRunGateM5")?.addEventListener("click", async () => {
+    try {
+      const res = await apiJson("/api/jobs/gate", {
+        method: "POST",
+        body: JSON.stringify({
+          baseline: ($("#m5GateBaseInput").value || "profile:v1_baseline").trim(),
+          candidate: ($("#m5GateCandInput").value || "profile:v2").trim(),
+          concurrency: Number($("#m5GateConcurrency").value || 6),
+          export_training: $("#m5GateRecordCycle").checked,
+          record_cycle: $("#m5GateRecordCycle").checked,
+        }),
+      });
+      toast(`已启动 M5 回归门禁 (${res.job.job_id})`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+  $("#btnAutoDraftM5")?.addEventListener("click", async () => {
+    try {
+      const baseVer = ($("#draftParentVersion")?.value || "v1_baseline").trim();
+      const targetVer = ($("#draftVersion").value || "").trim() || null;
+      const res = await apiJson("/api/jobs/improve", {
+        method: "POST",
+        body: JSON.stringify({
+          baseline_version: baseVer,
+          proposed_version: targetVer,
+          also_export: true,
+        }),
+      });
+      toast(`已启动 AI 诊断起草 (${res.job.job_id})，完成后将自动同步到策略下拉列表`);
+    } catch (err) { toast(err.message, "err"); }
+  });
+  $("#btnRunFullCycle")?.addEventListener("click", async () => {
+    try {
+      const draft = readDraftPayload();
+      draft.status = "active";
+      await apiJson("/api/agents/draft", { method: "POST", body: JSON.stringify(draft) });
+      const mineQuery = ($("#draftMineQuery")?.value || "").trim() || null;
+      const res = await apiJson("/api/jobs/run-cycle", {
+        method: "POST",
+        body: JSON.stringify({
+          version: draft.version,
+          parent_version: draft.parent_version || "v1_baseline",
+          mode: state.runMode,
+          task_ids: state.runMode === "custom" ? Array.from(state.customTaskIds) : null,
+          mine_query: mineQuery,
+          concurrency: Number($("#m1ConcurrencyInput").value || 4),
+        }),
+      });
+      toast(`🚀 已激活 ${draft.version} 并启动 Cycle #${res.job.cycle_id} 全闭环演化！`);
+    } catch (err) { toast(err.message, "err"); }
   });
 
   // Trigger API calls
@@ -2295,15 +2820,7 @@ function wireEvents() {
 
   // Profile load & save
   $("#profileLoadSelect").addEventListener("change", (e) => {
-    const p = (state.overview?.profiles || []).find((x) => x.version === e.target.value);
-    if (!p) return;
-    $("#draftVersion").value = p.version === "v1_baseline" ? "v2_draft" : p.version;
-    $("#draftModel").value = p.model || "deepseek-chat";
-    $("#draftTemperature").value = p.temperature ?? 0.7;
-    $("#draftChangelog").value = p.changelog || "";
-    $("#draftSystemPrompt").value = p.system_prompt || "";
-    $("#draftGuardrails").value = (p.guardrail_patches || []).join("\n");
-    $("#draftToolGuidance").value = (p.tool_guidance_patches || []).join("\n");
+    loadProfileIntoWorkbench(e.target.value);
   });
 
   $("#btnSaveDraft").addEventListener("click", async () => {

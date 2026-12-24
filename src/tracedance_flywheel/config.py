@@ -129,6 +129,14 @@ class AppConfig(BaseModel):
         return self.flywheel_dir / "cycles.jsonl"
 
     @property
+    def proposals_dir(self) -> Path:
+        return self.flywheel_dir / "proposals"
+
+    @property
+    def gates_dir(self) -> Path:
+        return self.flywheel_dir / "gates"
+
+    @property
     def specs_dir(self) -> Path:
         return self.data_dir / "specs"
 

@@ -47,6 +47,16 @@ from tracedance_flywheel.evaluation.runner import (
     default_comparison_candidates,
     resolve_candidate_spec,
 )
+from tracedance_flywheel.flywheel.data_exporter import (
+    export_training_datasets,
+    list_training_exports,
+)
+from tracedance_flywheel.flywheel.improver import generate_improvement_proposal
+from tracedance_flywheel.flywheel.orchestrator import run_flywheel_cycle
+from tracedance_flywheel.flywheel.regression import (
+    list_gate_reports,
+    run_regression_gate,
+)
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
@@ -1457,11 +1467,347 @@ def _cmd_inspect_eval(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_not_implemented(name: str, milestone: str) -> int:
+def _render_gate_report_console(gate) -> None:
+    badge = "[bold green]PASS[/bold green]" if gate.gate_status == "pass" else "[bold red]FAIL[/bold red]"
     console.print(
-        f"[yellow]Command `{name}` will be delivered in {milestone}.[/yellow]"
+        Panel.fit(
+            f"Gate ID: [cyan]{gate.gate_id}[/cyan] | Verdict: {badge}\n"
+            f"Comparison: [bold]{gate.baseline_version}[/bold] ({gate.overall_baseline_pass_rate*100:.1f}%, μ={gate.overall_baseline_mean_score:.2f}) "
+            f"→ [bold]{gate.candidate_version}[/bold] ({gate.overall_candidate_pass_rate*100:.1f}%, μ={gate.overall_candidate_mean_score:.2f}, "
+            f"Δ={gate.overall_delta_pass_rate*100:+.1f}pp)\n"
+            f"Benchmarks: fixed={len(gate.fixed_benchmark_ids)}, dynamic={len(gate.dynamic_benchmark_ids)} | "
+            f"Instances: {gate.total_instances} | Cost: ${gate.total_usage.estimated_cost_usd:.4f}",
+            title="M5 Regression Gate Report",
+        )
     )
-    return 1
+
+    ctbl = Table(title="Gate Checks")
+    ctbl.add_column("Check", style="cyan")
+    ctbl.add_column("Status", justify="center")
+    ctbl.add_column("Detail")
+    for ch in gate.checks:
+        st = "[green]PASS[/green]" if ch.passed else "[red]FAIL[/red]"
+        ctbl.add_row(ch.title, st, rich_escape(ch.detail))
+    console.print(ctbl)
+
+    dtbl = Table(title="Per-Behavior Diff (Fixed Regression + Dynamic New)")
+    dtbl.add_column("Spec ID", style="cyan")
+    dtbl.add_column("Bucket", style="dim")
+    dtbl.add_column("Frame", style="magenta")
+    dtbl.add_column("Target", justify="center")
+    dtbl.add_column("N", justify="right")
+    dtbl.add_column("Baseline", justify="right")
+    dtbl.add_column("Candidate", justify="right")
+    dtbl.add_column("Δ Pass", justify="right")
+    dtbl.add_column("Δ μ", justify="right")
+    dtbl.add_column("Status", justify="center")
+    for row in gate.spec_diffs:
+        d_color = "green" if row.delta_pass_rate > 0 else ("red" if row.delta_pass_rate < 0 else "dim")
+        st = (
+            "[bold red]REGRESSED[/bold red]"
+            if row.regressed
+            else ("[bold green]IMPROVED[/bold green]" if row.improved else "[dim]STABLE[/dim]")
+        )
+        dtbl.add_row(
+            row.spec_id,
+            row.suite_bucket,
+            row.frame.upper(),
+            "TARGET" if row.is_target else "-",
+            str(row.count),
+            f"{row.baseline_pass_rate*100:.1f}% ({row.baseline_passed}/{row.count})",
+            f"{row.candidate_pass_rate*100:.1f}% ({row.candidate_passed}/{row.count})",
+            f"[{d_color}]{row.delta_pass_rate*100:+.1f}pp[/{d_color}]",
+            f"{row.delta_mean_score:+.2f}",
+            st,
+        )
+    console.print(dtbl)
+
+
+def _cmd_improve(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.from_eval:
+        eval_report = load_eval_run(cfg.eval_runs_dir / args.from_eval)
+    else:
+        runs = list_eval_runs(cfg.eval_runs_dir)
+        if not runs:
+            console.print("[red]No M4 evaluation runs found. Run `tracedance eval` first.[/red]")
+            return 1
+        eval_report = runs[-1]
+
+    event_bus = FlywheelEventBus(cfg.events_jsonl_path, cfg.cycles_jsonl_path)
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    current_cycle = max(1, len(cycle_store.list_cycles()))
+
+    # 1. Generate v{k+1} draft profile via Strong Model (unless --export-only)
+    if not args.export_only:
+        cfg.resolve_api_key(required=True)
+        event_bus.emit(
+            stage="m5_improve",
+            event_type="stage_start",
+            cycle_id=current_cycle,
+            version=args.target_version or "v2",
+            message=f"[CLI] Diagnosing `{eval_report.run_id}` and synthesizing next AgentProfile draft...",
+        )
+        proposal, prop_path, prof_path = asyncio.run(
+            generate_improvement_proposal(
+                cfg,
+                eval_report=eval_report,
+                baseline_version=args.baseline_version,
+                proposed_version=args.target_version,
+                baseline_candidate_id=args.baseline_candidate,
+                target_spec_ids=args.target_spec or None,
+                max_targets=args.max_targets,
+                model_override=args.model,
+                temperature_override=args.temperature,
+            )
+        )
+        prof = proposal.proposed_profile
+        console.print(
+            Panel.fit(
+                f"Proposal: [cyan]{proposal.proposal_id}[/cyan]\n"
+                f"Upgrade: [bold]{proposal.baseline_version}[/bold] → [bold green]{proposal.proposed_version}[/bold green] "
+                f"(model={prof.model}, temp={prof.temperature})\n"
+                f"Targets: {', '.join(t.spec_id for t in proposal.target_specs)}\n"
+                f"Diagnosis: {rich_escape(proposal.diagnosis_summary)}\n"
+                f"Draft Profile YAML: [underline]{prof_path}[/underline]\n"
+                f"Proposal Report: [underline]{prop_path}[/underline]\n"
+                f"Cost: {proposal.usage.total_tokens:,} tokens (${proposal.usage.estimated_cost_usd:.5f})",
+                title="M5 Semi-Automatic Improvement Draft",
+            )
+        )
+        gtbl = Table(title=f"Proposed Guardrails ({len(prof.guardrail_patches)}) & Tool Guidance ({len(prof.tool_guidance_patches)})")
+        gtbl.add_column("Kind", style="magenta", no_wrap=True)
+        gtbl.add_column("Patch Rule")
+        for g in prof.guardrail_patches:
+            gtbl.add_row("guardrail", rich_escape(g))
+        for t in prof.tool_guidance_patches:
+            gtbl.add_row("tool_guidance", rich_escape(t))
+        for h in proposal.harness_recommendations:
+            gtbl.add_row("harness_rec", rich_escape(h))
+        console.print(gtbl)
+
+        event_bus.emit(
+            stage="m5_improve",
+            event_type="stage_complete",
+            cycle_id=current_cycle,
+            version=proposal.proposed_version,
+            usage=proposal.usage,
+            message=f"[CLI] Drafted `{proposal.proposed_version}` ({len(prof.guardrail_patches)} guardrails, {len(prof.tool_guidance_patches)} tool patches)",
+        )
+
+    # 2. Export SFT / DPO / Rubric-RL datasets (unless --propose-only)
+    if not args.propose_only:
+        eval_ids = args.export_eval_runs or [eval_report.run_id]
+        manifest, export_dir = export_training_datasets(
+            cfg,
+            eval_run_ids=eval_ids,
+            export_id=args.export_id,
+            min_chosen_score=args.min_chosen_score,
+            max_rejected_score=args.max_rejected_score,
+            min_score_gap=args.min_score_gap,
+            include_source_rejected=not args.no_source_rejected,
+        )
+        audit_badge = "[green]PASS[/green]" if manifest.secret_audit_passed else "[red]FAIL[/red]"
+        console.print(
+            Panel.fit(
+                f"Export ID: [cyan]{manifest.export_id}[/cyan]\n"
+                f"SFT Samples: [bold green]{manifest.sft_count}[/bold green] | "
+                f"DPO Pairs: [bold cyan]{manifest.dpo_count}[/bold cyan] (source-violated fallback: {manifest.source_rejected_pairs_count}) | "
+                f"Rubric-RL Items: [bold magenta]{manifest.rubric_rl_count}[/bold magenta]\n"
+                f"Secret Leak Audit: {audit_badge}\n"
+                f"Output Dir: [underline]{export_dir}[/underline]",
+                title="M5 Training Data Export (SFT / DPO / Rubric-RL)",
+            )
+        )
+        event_bus.emit(
+            stage="m5_improve",
+            event_type="log",
+            cycle_id=current_cycle,
+            version=args.target_version or args.baseline_version,
+            message=f"[CLI] Exported training data `{manifest.export_id}`: SFT={manifest.sft_count}, DPO={manifest.dpo_count}, RL={manifest.rubric_rl_count}",
+        )
+
+    return 0
+
+
+def _cmd_gate(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.list:
+        gates = list_gate_reports(cfg.gates_dir)
+        if not gates:
+            console.print(f"[yellow]No M5 gate reports found in {cfg.gates_dir}.[/yellow]")
+            return 1
+        tbl = Table(title=f"M5 Regression Gate History ({len(gates)})")
+        tbl.add_column("Gate ID", style="cyan")
+        tbl.add_column("Comparison")
+        tbl.add_column("Verdict", justify="center")
+        tbl.add_column("Overall Diff", justify="right")
+        tbl.add_column("Target Diff", justify="right")
+        tbl.add_column("Regressed", justify="right")
+        for g in reversed(gates):
+            st = "[green]PASS[/green]" if g.gate_status == "pass" else "[red]FAIL[/red]"
+            t_diff = f"{g.target_delta_pass_rate*100:+.1f}pp" if g.target_delta_pass_rate is not None else "—"
+            tbl.add_row(
+                g.gate_id,
+                f"{g.baseline_version} → {g.candidate_version}",
+                st,
+                f"{g.overall_baseline_pass_rate*100:.1f}% → {g.overall_candidate_pass_rate*100:.1f}% ({g.overall_delta_pass_rate*100:+.1f}pp)",
+                t_diff,
+                str(len(g.regressed_specs)),
+            )
+        console.print(tbl)
+        return 0
+
+    if not args.from_eval:
+        cfg.resolve_api_key(required=True)
+
+    event_bus = FlywheelEventBus(cfg.events_jsonl_path, cfg.cycles_jsonl_path)
+    cycle_store = CycleStore(cfg.cycles_jsonl_path)
+    target_cycle_id = args.cycle_id or cycle_store.next_cycle_id()
+
+    event_bus.emit(
+        stage="m5_gate",
+        event_type="stage_start",
+        cycle_id=target_cycle_id,
+        version=args.candidate.replace("profile:", ""),
+        message=f"[CLI] Running M5 Regression Gate: {args.baseline} vs {args.candidate}",
+    )
+
+    def _on_phase(phase: str, msg: str) -> None:
+        console.print(f"[bold cyan]{msg}[/bold cyan]")
+        event_bus.emit(
+            stage="m4_eval",
+            event_type="log",
+            cycle_id=target_cycle_id,
+            version=args.candidate.replace("profile:", ""),
+            message=f"[Gate/{phase}] {msg}",
+        )
+
+    def _on_prog(phase: str, cur: int, tot: int, msg: str, u: Optional[TokenUsage]) -> None:
+        if cur == 1 or cur == tot or cur % 5 == 0:
+            console.print(f"  [dim][{phase} {cur}/{tot}][/dim] {rich_escape(msg)}")
+        event_bus.emit(
+            stage="m4_eval",
+            event_type="progress",
+            cycle_id=target_cycle_id,
+            version=args.candidate.replace("profile:", ""),
+            current=cur,
+            total=tot,
+            usage=u,
+            message=f"[Gate/{phase}] {msg}",
+        )
+
+    gate, eval_report, gate_dir = asyncio.run(
+        run_regression_gate(
+            cfg,
+            baseline_spec=args.baseline,
+            candidate_spec=args.candidate,
+            target_spec_ids=args.target_spec or None,
+            fixed_benchmark_ids=args.benchmark or None,
+            dynamic_benchmark_ids=args.dynamic_benchmark or None,
+            from_eval_run_id=args.from_eval,
+            run_id=args.run_id,
+            gate_id=args.gate_id,
+            pass_threshold=args.pass_threshold,
+            concurrency=args.concurrency,
+            judge_limit=args.judge_limit,
+            max_instances_per_benchmark=args.max_instances_per_benchmark,
+            on_phase=_on_phase,
+            on_progress=_on_prog,
+        )
+    )
+    _render_gate_report_console(gate)
+    console.print(f"[bold green]Saved Gate report to:[/bold green] {gate_dir}")
+
+    event_bus.emit(
+        stage="m5_gate",
+        event_type="stage_complete",
+        cycle_id=target_cycle_id,
+        version=gate.candidate_version,
+        usage=gate.total_usage,
+        message=f"[CLI] {gate.summary}",
+    )
+
+    if args.export_training:
+        manifest, export_dir = export_training_datasets(
+            cfg,
+            eval_reports=[eval_report],
+            export_id=f"gate_{gate.gate_id}",
+        )
+        console.print(
+            f"[bold cyan]Exported training assets:[/bold cyan] SFT={manifest.sft_count}, "
+            f"DPO={manifest.dpo_count}, RL={manifest.rubric_rl_count} -> {export_dir}"
+        )
+
+    if args.record_cycle:
+        snap = build_cycle_snapshot_from_artifacts(
+            cfg,
+            cycle_id=target_cycle_id,
+            version=gate.candidate_version,
+            run_mode=args.run_mode,
+            optimization_summary=gate.summary,
+            eval_report=eval_report,
+            eval_candidate_id=gate.candidate_candidate_id,
+        )
+        snap.gate_status = gate.gate_status
+        cycle_store.append_cycle(snap, event_bus=event_bus)
+        console.print(
+            f"[bold cyan]Recorded Cycle #{snap.cycle_id}[/bold cyan] ({snap.version}, "
+            f"pass={snap.overall_pass_rate*100:.1f}%, gate={snap.gate_status}) in {cfg.cycles_jsonl_path}"
+            if snap.overall_pass_rate is not None
+            else f"[bold cyan]Recorded Cycle #{snap.cycle_id}[/bold cyan] in {cfg.cycles_jsonl_path}"
+        )
+
+    return 0 if gate.gate_status == "pass" else 2
+
+
+def _cmd_run_cycle(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    cfg.resolve_api_key(required=True)
+    console.print(
+        Panel.fit(
+            f"Running Full Closed-Loop Flywheel Cycle\n"
+            f"Upgrade: [bold]{args.parent_version}[/bold] → [bold green]{args.version}[/bold green] | "
+            f"Mode: [yellow]{args.preset}[/yellow] | Concurrency: {args.concurrency}\n"
+            f"Optional Mining Query: {rich_escape(args.mine_query or args.mine_spec or '(none)')}",
+            title="TraceDance M5 Closed-Loop Cycle Orchestrator",
+        )
+    )
+
+    res = asyncio.run(
+        run_flywheel_cycle(
+            cfg,
+            version=args.version,
+            parent_version=args.parent_version,
+            run_mode=args.preset,
+            mine_query=args.mine_query,
+            mine_spec_id=args.mine_spec,
+            target_spec_ids=args.target_spec or None,
+            concurrency=args.concurrency,
+            judge_limit=args.judge_limit,
+            max_instances_per_benchmark=args.max_instances_per_benchmark,
+            skip_m1=args.skip_m1,
+            skip_m2_m3=args.skip_m2_m3,
+            auto_draft_next=args.auto_draft_next,
+            cycle_id=args.cycle_id,
+            on_log=lambda m: console.print(f"  [dim]{rich_escape(m)}[/dim]"),
+        )
+    )
+    gate_dict = res["gate_report"]
+    exp_dict = res["export_manifest"]
+    snap_dict = res["cycle_snapshot"]
+    console.print(
+        Panel.fit(
+            f"[bold green]Cycle #{res['cycle_id']} Complete![/bold green]\n"
+            f"Gate: [bold]{gate_dict['gate_status'].upper()}[/bold] — {rich_escape(gate_dict['summary'])}\n"
+            f"M1 Traces: {res['m1_sessions']} | Dynamic Benchmarks: {res['dynamic_benchmark_ids']}\n"
+            f"Training Export: SFT={exp_dict['sft_count']} (cum {snap_dict['cumulative_sft_samples']}), "
+            f"DPO={exp_dict['dpo_count']} (cum {snap_dict['cumulative_dpo_pairs']}), RL={exp_dict['rubric_rl_count']}\n"
+            f"Cycle Ledger updated: {cfg.cycles_jsonl_path}",
+            title=f"Cycle #{res['cycle_id']} Summary",
+        )
+    )
+    return 0 if gate_dict["gate_status"] == "pass" else 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1569,9 +1915,60 @@ def build_parser() -> argparse.ArgumentParser:
     p_ie.add_argument("--run-id", default=None, help="Evaluation run_id under data/eval_runs/ (omit to list all)")
     p_ie.add_argument("--show", default=None, help="Show detailed side-by-side dissection for a specific instance_id")
 
-    # Forward placeholders for M5
-    sub.add_parser("improve", help="[M5] Run targeted optimization and training data export")
-    sub.add_parser("gate", help="[M5] Run v1 vs v2 regression gate")
+    # M5: improve (semi-automatic draft proposal + SFT/DPO/Rubric-RL export)
+    p_imp = sub.add_parser("improve", help="[M5] Diagnose M4 failures, draft v{k+1} AgentProfile, and export SFT/DPO/Rubric-RL data")
+    p_imp.add_argument("--from-eval", default=None, help="Source M4 eval run_id (default: latest eval run)")
+    p_imp.add_argument("--baseline-version", default="v1_baseline", help="Current baseline AgentProfile version (default: v1_baseline)")
+    p_imp.add_argument("--target-version", default=None, help="Proposed next version tag (default: auto-increment e.g. v2)")
+    p_imp.add_argument("--baseline-candidate", default=None, help="Specific candidate_id in eval run to diagnose")
+    p_imp.add_argument("--target-spec", action="append", default=None, help="Target weak spec_id(s) to focus on (repeatable; default: auto top-3 weakest)")
+    p_imp.add_argument("--max-targets", type=int, default=3, help="Max auto-selected weak target specs (default: 3)")
+    p_imp.add_argument("--model", default=None, help="Optional model override for proposed profile (e.g. deepseek-chat / deepseek-reasoner)")
+    p_imp.add_argument("--temperature", type=float, default=None, help="Optional temperature override for proposed profile")
+    p_imp.add_argument("--propose-only", action="store_true", help="Only generate v{k+1} draft profile (skip training data export)")
+    p_imp.add_argument("--export-only", action="store_true", help="Only export SFT/DPO/Rubric-RL training data (skip Strong Model proposal)")
+    p_imp.add_argument("--export-eval-runs", action="append", default=None, help="Eval run_id(s) to include in training export")
+    p_imp.add_argument("--export-id", default=None, help="Custom export bundle ID under data/training_exports/")
+    p_imp.add_argument("--min-chosen-score", type=float, default=4.0, help="Min mean judge score for SFT/DPO Chosen (default: 4.0)")
+    p_imp.add_argument("--max-rejected-score", type=float, default=2.5, help="Max mean judge score for DPO Rejected (default: 2.5)")
+    p_imp.add_argument("--min-score-gap", type=float, default=1.5, help="Min (chosen - rejected) score gap for DPO pairs (default: 1.5)")
+    p_imp.add_argument("--no-source-rejected", action="store_true", help="Do not use source-model violated turns as DPO rejected fallback")
+
+    # M5: gate (v{k} vs v{k+1} regression gate across fixed + dynamic benchmarks)
+    p_gate = sub.add_parser("gate", help="[M5] Run v{k} vs v{k+1} Regression Gate across fixed + dynamic benchmarks")
+    p_gate.add_argument("--list", action="store_true", help="List persisted Regression Gate reports")
+    p_gate.add_argument("--baseline", default="profile:v1_baseline", help="Baseline candidate spec (default: profile:v1_baseline)")
+    p_gate.add_argument("--candidate", default="profile:v2", help="Upgraded candidate spec (default: profile:v2)")
+    p_gate.add_argument("--from-eval", default=None, help="Reuse existing M4 eval run_id instead of running LLM evaluation")
+    p_gate.add_argument("--run-id", default=None, help="Custom M4 eval run_id (for checkpoint resumption)")
+    p_gate.add_argument("--gate-id", default=None, help="Custom gate_id under data/flywheel/gates/")
+    p_gate.add_argument("--target-spec", action="append", default=None, help="Explicit target weak spec_id(s) (repeatable)")
+    p_gate.add_argument("--benchmark", action="append", default=None, help="Fixed regression benchmark_id(s) (default: all built benchmarks)")
+    p_gate.add_argument("--dynamic-benchmark", action="append", default=None, help="Dynamic new-cycle benchmark_id(s)")
+    p_gate.add_argument("--pass-threshold", type=float, default=4.0, help="Judge pass threshold (default: 4.0)")
+    p_gate.add_argument("--concurrency", type=int, default=6, help="Concurrent evaluation calls (default: 6)")
+    p_gate.add_argument("--judge-limit", type=int, default=None, help="Optional cap on judges from judge_panel")
+    p_gate.add_argument("--max-instances-per-benchmark", type=int, default=None, help="Optional cap per benchmark")
+    p_gate.add_argument("--export-training", action="store_true", help="Also export SFT/DPO/Rubric-RL datasets from this gate evaluation")
+    p_gate.add_argument("--record-cycle", action="store_true", help="Append CycleSnapshot to data/flywheel/cycles.jsonl")
+    p_gate.add_argument("--cycle-id", type=int, default=None, help="Explicit cycle_id when --record-cycle is set")
+    p_gate.add_argument("--run-mode", choices=["fast_demo", "full", "custom"], default="full", help="Run mode recorded in CycleSnapshot")
+
+    # M5: run-cycle (full closed-loop M1 -> M2 -> M3 -> M4/Gate -> Export -> CycleSnapshot)
+    p_cyc = sub.add_parser("run-cycle", help="[M5] Execute one complete closed-loop flywheel cycle (M1->M2->M3->Gate->Export->CycleSnapshot)")
+    p_cyc.add_argument("--version", required=True, help="Target upgraded AgentProfile version (e.g. v2, v3)")
+    p_cyc.add_argument("--parent-version", default="v1_baseline", help="Parent baseline AgentProfile version (default: v1_baseline)")
+    p_cyc.add_argument("--preset", choices=["fast_demo", "full"], default="fast_demo", help="M1 task subset preset (default: fast_demo)")
+    p_cyc.add_argument("--mine-query", default=None, help="Optional NL mining query to discover new pitfalls in new traces")
+    p_cyc.add_argument("--mine-spec", default=None, help="Optional spec_id to mine on new traces and grow dynamic benchmarks")
+    p_cyc.add_argument("--target-spec", action="append", default=None, help="Target weak spec_id(s) for regression gate")
+    p_cyc.add_argument("--concurrency", type=int, default=6, help="Concurrency for M1 & M4")
+    p_cyc.add_argument("--judge-limit", type=int, default=None, help="Optional limit on Judge Panel size")
+    p_cyc.add_argument("--max-instances-per-benchmark", type=int, default=None, help="Optional cap per benchmark")
+    p_cyc.add_argument("--skip-m1", action="store_true", help="Skip M1 collection (reuse existing traces for --version)")
+    p_cyc.add_argument("--skip-m2-m3", action="store_true", help="Skip M2/M3 dynamic benchmark expansion")
+    p_cyc.add_argument("--auto-draft-next", action="store_true", help="Also auto-draft the next version profile after this cycle completes")
+    p_cyc.add_argument("--cycle-id", type=int, default=None, help="Explicit cycle_id (default: auto-increment)")
 
     return parser
 
@@ -1601,11 +1998,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_eval(args)
     if args.command == "inspect-eval":
         return _cmd_inspect_eval(args)
-    milestone_map = {
-        "improve": "Milestone 5 (M5)",
-        "gate": "Milestone 5 (M5)",
-    }
-    return _cmd_not_implemented(args.command, milestone_map.get(args.command, "future milestone"))
+    if args.command == "improve":
+        return _cmd_improve(args)
+    if args.command == "gate":
+        return _cmd_gate(args)
+    if args.command == "run-cycle":
+        return _cmd_run_cycle(args)
+    return 1
 
 
 if __name__ == "__main__":

@@ -32,10 +32,13 @@ from tracedance_flywheel.dashboard.data_loader import (
     get_benchmark_instance_detail,
     get_eval_case_detail,
     get_eval_run_detail,
+    get_export_detail,
+    get_gate_detail,
     get_trace_detail,
     list_trace_versions,
     load_benchmark_artifacts,
     load_eval_artifacts,
+    load_flywheel_artifacts,
     load_mining_artifacts,
     summarize_trace_corpus,
 )
@@ -48,11 +51,19 @@ from tracedance_flywheel.dashboard.presets import (
     save_agent_profile,
 )
 from tracedance_flywheel.dashboard.telemetry import CycleStore, FlywheelEventBus
-from tracedance_flywheel.evaluation.report import run_full_m4_evaluation
+from tracedance_flywheel.evaluation.report import (
+    list_eval_runs,
+    load_eval_run,
+    run_full_m4_evaluation,
+)
 from tracedance_flywheel.evaluation.runner import (
     default_comparison_candidates,
     resolve_candidate_spec,
 )
+from tracedance_flywheel.flywheel.data_exporter import export_training_datasets
+from tracedance_flywheel.flywheel.improver import generate_improvement_proposal
+from tracedance_flywheel.flywheel.orchestrator import run_flywheel_cycle
+from tracedance_flywheel.flywheel.regression import run_regression_gate
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.efficiency import run_efficiency_comparison
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
@@ -142,6 +153,58 @@ class SaveAgentDraftRequest(BaseModel):
     status: str = "draft"
 
 
+class ImproveJobRequest(BaseModel):
+    eval_run_id: Optional[str] = None
+    baseline_version: str = "v1_baseline"
+    proposed_version: Optional[str] = None
+    baseline_candidate_id: Optional[str] = None
+    target_spec_ids: Optional[list[str]] = None
+    max_targets: int = Field(default=3, ge=1, le=7)
+    model_override: Optional[str] = None
+    temperature_override: Optional[float] = None
+    also_export: bool = True
+
+
+class ExportTrainingRequest(BaseModel):
+    eval_run_ids: Optional[list[str]] = None
+    export_id: Optional[str] = None
+    min_chosen_score: float = Field(default=4.0, ge=1.0, le=5.0)
+    max_rejected_score: float = Field(default=2.5, ge=0.0, le=4.0)
+    min_score_gap: float = Field(default=1.5, ge=0.5, le=5.0)
+    include_source_rejected: bool = True
+
+
+class GateJobRequest(BaseModel):
+    baseline: str = "profile:v1_baseline"
+    candidate: str = "profile:v2"
+    from_eval_run_id: Optional[str] = None
+    target_spec_ids: Optional[list[str]] = None
+    fixed_benchmark_ids: Optional[list[str]] = None
+    dynamic_benchmark_ids: Optional[list[str]] = None
+    concurrency: int = Field(default=4, ge=1, le=8)
+    judge_limit: Optional[int] = Field(default=None, ge=1, le=5)
+    max_instances_per_benchmark: Optional[int] = Field(default=None, ge=1, le=200)
+    export_training: bool = True
+    record_cycle: bool = True
+    run_mode: RunMode = "full"
+
+
+class RunCycleJobRequest(BaseModel):
+    version: str
+    parent_version: str = "v1_baseline"
+    mode: RunMode = "fast_demo"
+    task_ids: Optional[list[str]] = None
+    mine_query: Optional[str] = None
+    mine_spec_id: Optional[str] = None
+    target_spec_ids: Optional[list[str]] = None
+    concurrency: int = Field(default=4, ge=1, le=8)
+    judge_limit: Optional[int] = Field(default=None, ge=1, le=5)
+    max_instances_per_benchmark: Optional[int] = Field(default=None, ge=1, le=200)
+    skip_m1: bool = False
+    skip_m2_m3: bool = False
+    auto_draft_next: bool = False
+
+
 class DashboardState:
     """Shared server runtime holding config, telemetry bus, cycle ledger, and jobs."""
 
@@ -224,6 +287,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         mining = load_mining_artifacts(cfg)
         benchmarks = load_benchmark_artifacts(cfg)
         evals = load_eval_artifacts(cfg)
+        flywheel = load_flywheel_artifacts(cfg)
         stages = compute_flywheel_stages(
             cfg,
             active_stages=state.active_stages,
@@ -253,6 +317,7 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
             "mining": mining,
             "benchmarks": benchmarks,
             "evals": evals,
+            "flywheel": flywheel,
             "profiles": profiles,
             "recent_events": recent_events,
             "jobs": list(state.jobs.values())[-20:],
@@ -382,6 +447,41 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
         md_path = cfg.eval_runs_dir / run_id / "report.md"
         if not md_path.is_file():
             raise HTTPException(status_code=404, detail=f"Markdown report not found for {run_id}")
+        return FileResponse(md_path, media_type="text/markdown; charset=utf-8")
+
+    @app.get("/api/flywheel")
+    async def api_flywheel() -> dict[str, Any]:
+        return load_flywheel_artifacts(cfg)
+
+    @app.get("/api/flywheel/gates/{gate_id}")
+    async def api_gate_detail(gate_id: str) -> dict[str, Any]:
+        detail = get_gate_detail(cfg, gate_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Regression gate not found: {gate_id}")
+        return detail
+
+    @app.get("/api/flywheel/gates/{gate_id}/report", include_in_schema=False)
+    async def api_gate_md_report(gate_id: str) -> FileResponse:
+        md_path = cfg.gates_dir / gate_id / "gate_report.md"
+        if not md_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Gate markdown report not found for {gate_id}")
+        return FileResponse(md_path, media_type="text/markdown; charset=utf-8")
+
+    @app.get("/api/flywheel/exports/{export_id}")
+    async def api_export_detail(
+        export_id: str,
+        limit: int = Query(default=12, ge=1, le=50),
+    ) -> dict[str, Any]:
+        detail = get_export_detail(cfg, export_id, sft_limit=limit, dpo_limit=limit)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Training export not found: {export_id}")
+        return detail
+
+    @app.get("/api/flywheel/exports/{export_id}/preview", include_in_schema=False)
+    async def api_export_preview_md(export_id: str) -> FileResponse:
+        md_path = cfg.training_exports_dir / export_id / "preview.md"
+        if not md_path.is_file():
+            raise HTTPException(status_code=404, detail=f"Export preview not found for {export_id}")
         return FileResponse(md_path, media_type="text/markdown; charset=utf-8")
 
     @app.get("/api/agents")
@@ -1097,6 +1197,340 @@ def create_app(config: Optional[AppConfig] = None) -> FastAPI:
                 )
             finally:
                 state.active_stages.discard("m4_eval")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/export")
+    async def api_job_export(req: ExportTrainingRequest) -> dict[str, Any]:
+        try:
+            manifest, out_dir = export_training_datasets(
+                cfg,
+                eval_run_ids=req.eval_run_ids,
+                export_id=req.export_id,
+                min_chosen_score=req.min_chosen_score,
+                max_rejected_score=req.max_rejected_score,
+                min_score_gap=req.min_score_gap,
+                include_source_rejected=req.include_source_rejected,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        state.event_bus.emit(
+            stage="m5_improve",
+            event_type="log",
+            cycle_id=max(1, len(state.cycle_store.list_cycles())),
+            version="training_export",
+            message=(
+                f"Exported M5 training bundle `{manifest.export_id}`: "
+                f"SFT={manifest.sft_count}, DPO={manifest.dpo_count}, Rubric-RL={manifest.rubric_rl_count}"
+            ),
+            payload={"export_id": manifest.export_id, "output_dir": str(out_dir)},
+        )
+        return {
+            "manifest": manifest.model_dump(),
+            "output_dir": str(out_dir),
+            "flywheel": load_flywheel_artifacts(cfg),
+        }
+
+    @app.post("/api/jobs/improve")
+    async def api_job_improve(req: ImproveJobRequest) -> dict[str, Any]:
+        try:
+            cfg.resolve_api_key(required=True)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if req.eval_run_id:
+            run_dir = cfg.eval_runs_dir / req.eval_run_id
+            if not run_dir.is_dir():
+                raise HTTPException(status_code=404, detail=f"Eval run not found: {req.eval_run_id}")
+            eval_report = load_eval_run(run_dir)
+        else:
+            runs = list_eval_runs(cfg.eval_runs_dir)
+            if not runs:
+                raise HTTPException(status_code=404, detail="No M4 evaluation runs found. Run M4 eval first.")
+            eval_report = runs[-1]
+
+        job_id = f"m5imp_{uuid.uuid4().hex[:8]}"
+        current_cycle = max(1, len(state.cycle_store.list_cycles()))
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m5_improve",
+            "status": "running",
+            "baseline_version": req.baseline_version,
+            "proposed_version": req.proposed_version,
+            "eval_run_id": eval_report.run_id,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m5_improve")
+            state.event_bus.emit(
+                stage="m5_improve",
+                event_type="stage_start",
+                cycle_id=current_cycle,
+                version=req.proposed_version or req.baseline_version,
+                message=f"Diagnosing `{eval_report.run_id}` and synthesizing targeted `{req.baseline_version} -> {req.proposed_version or 'next'}` draft...",
+                payload={"job_id": job_id},
+            )
+            try:
+                proposal, _prop_path, _prof_path = await generate_improvement_proposal(
+                    cfg,
+                    eval_report=eval_report,
+                    baseline_version=req.baseline_version,
+                    proposed_version=req.proposed_version,
+                    baseline_candidate_id=req.baseline_candidate_id,
+                    target_spec_ids=req.target_spec_ids,
+                    max_targets=req.max_targets,
+                    model_override=req.model_override,
+                    temperature_override=req.temperature_override,
+                )
+                job_rec["proposal_id"] = proposal.proposal_id
+                job_rec["proposed_version"] = proposal.proposed_version
+                if req.also_export:
+                    exp_manifest, _exp_dir = export_training_datasets(
+                        cfg,
+                        eval_reports=[eval_report],
+                    )
+                    job_rec["export_id"] = exp_manifest.export_id
+
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m5_improve",
+                    event_type="stage_complete",
+                    cycle_id=current_cycle,
+                    version=proposal.proposed_version,
+                    usage=proposal.usage,
+                    message=(
+                        f"M5 draft `{proposal.proposed_version}` ready ({len(proposal.proposed_profile.guardrail_patches)} guardrails, "
+                        f"{len(proposal.proposed_profile.tool_guidance_patches)} tool patches) — review in Workbench!"
+                    ),
+                    payload={
+                        "job_id": job_id,
+                        "proposal_id": proposal.proposal_id,
+                        "proposed_version": proposal.proposed_version,
+                    },
+                )
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m5_improve",
+                    event_type="stage_error",
+                    cycle_id=current_cycle,
+                    version=req.baseline_version,
+                    message=f"M5 improvement synthesis failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m5_improve")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/gate")
+    async def api_job_gate(req: GateJobRequest) -> dict[str, Any]:
+        if not req.from_eval_run_id:
+            try:
+                cfg.resolve_api_key(required=True)
+            except RuntimeError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = f"m5gate_{uuid.uuid4().hex[:8]}"
+        next_cid = state.cycle_store.next_cycle_id()
+        cand_ver = req.candidate.replace("profile:", "")
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m5_gate",
+            "status": "running",
+            "baseline": req.baseline,
+            "candidate": req.candidate,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m5_gate")
+            state.event_bus.emit(
+                stage="m5_gate",
+                event_type="stage_start",
+                cycle_id=next_cid,
+                version=cand_ver,
+                message=f"Starting M5 Regression Gate: {req.baseline} vs {req.candidate}",
+                payload={"job_id": job_id},
+            )
+
+            def _on_phase(phase: str, msg: str) -> None:
+                state.event_bus.emit(
+                    stage="m4_eval",
+                    event_type="log",
+                    cycle_id=next_cid,
+                    version=cand_ver,
+                    message=f"[Gate/{phase}] {msg}",
+                    payload={"job_id": job_id},
+                )
+
+            def _on_prog(phase: str, cur: int, tot: int, msg: str, u: Optional[TokenUsage]) -> None:
+                state.event_bus.emit(
+                    stage="m4_eval",
+                    event_type="progress",
+                    cycle_id=next_cid,
+                    version=cand_ver,
+                    current=cur,
+                    total=tot,
+                    usage=u,
+                    message=f"[Gate/{phase}] {msg}",
+                    payload={"job_id": job_id},
+                )
+
+            try:
+                gate, eval_report, _gate_dir = await run_regression_gate(
+                    cfg,
+                    baseline_spec=req.baseline,
+                    candidate_spec=req.candidate,
+                    target_spec_ids=req.target_spec_ids,
+                    fixed_benchmark_ids=req.fixed_benchmark_ids,
+                    dynamic_benchmark_ids=req.dynamic_benchmark_ids,
+                    from_eval_run_id=req.from_eval_run_id,
+                    concurrency=req.concurrency,
+                    judge_limit=req.judge_limit,
+                    max_instances_per_benchmark=req.max_instances_per_benchmark,
+                    on_phase=_on_phase,
+                    on_progress=_on_prog,
+                )
+                job_rec["gate_id"] = gate.gate_id
+                job_rec["gate_status"] = gate.gate_status
+
+                if req.export_training:
+                    exp_manifest, _exp_dir = export_training_datasets(
+                        cfg,
+                        eval_reports=[eval_report],
+                        export_id=f"gate_{gate.gate_id}",
+                    )
+                    job_rec["export_id"] = exp_manifest.export_id
+
+                if req.record_cycle:
+                    snap = build_cycle_snapshot_from_artifacts(
+                        cfg,
+                        cycle_id=state.cycle_store.next_cycle_id(),
+                        version=gate.candidate_version,
+                        run_mode=req.run_mode,
+                        optimization_summary=gate.summary,
+                        eval_report=eval_report,
+                        eval_candidate_id=gate.candidate_candidate_id,
+                    )
+                    snap.gate_status = gate.gate_status
+                    state.cycle_store.append_cycle(snap, event_bus=state.event_bus)
+
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m5_gate",
+                    event_type="stage_complete",
+                    cycle_id=next_cid,
+                    version=gate.candidate_version,
+                    usage=gate.total_usage,
+                    message=gate.summary,
+                    payload={"job_id": job_id, "gate_id": gate.gate_id, "gate_status": gate.gate_status},
+                )
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m5_gate",
+                    event_type="stage_error",
+                    cycle_id=next_cid,
+                    version=cand_ver,
+                    message=f"M5 Regression Gate failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m5_gate")
+
+        state.spawn_task(_run())
+        return {"job": job_rec}
+
+    @app.post("/api/jobs/run-cycle")
+    async def api_job_run_cycle(req: RunCycleJobRequest) -> dict[str, Any]:
+        try:
+            cfg.resolve_api_key(required=True)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        profile = load_agent_profile(cfg.agents_dir, req.version)
+        if profile is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"AgentProfile `{req.version}` not found. Save the draft profile first.",
+            )
+
+        job_id = f"cycle_{uuid.uuid4().hex[:8]}"
+        next_cid = state.cycle_store.next_cycle_id()
+        job_rec: dict[str, Any] = {
+            "job_id": job_id,
+            "stage": "m5_gate",
+            "status": "running",
+            "cycle_id": next_cid,
+            "version": req.version,
+            "parent_version": req.parent_version,
+            "mode": req.mode,
+            "started_at": utc_now_iso(),
+            "finished_at": None,
+            "error": None,
+        }
+        state.jobs[job_id] = job_rec
+
+        async def _run() -> None:
+            state.active_stages.add("m5_gate")
+            try:
+                res = await run_flywheel_cycle(
+                    cfg,
+                    version=req.version,
+                    parent_version=req.parent_version,
+                    run_mode=req.mode,
+                    custom_task_ids=req.task_ids,
+                    mine_query=req.mine_query,
+                    mine_spec_id=req.mine_spec_id,
+                    target_spec_ids=req.target_spec_ids,
+                    concurrency=req.concurrency,
+                    judge_limit=req.judge_limit,
+                    max_instances_per_benchmark=req.max_instances_per_benchmark,
+                    skip_m1=req.skip_m1,
+                    skip_m2_m3=req.skip_m2_m3,
+                    auto_draft_next=req.auto_draft_next,
+                    cycle_id=next_cid,
+                    event_bus=state.event_bus,
+                    cycle_store=state.cycle_store,
+                )
+                job_rec["status"] = "completed"
+                job_rec["finished_at"] = utc_now_iso()
+                job_rec["gate_status"] = res["gate_report"]["gate_status"]
+                job_rec["gate_id"] = res["gate_report"]["gate_id"]
+                job_rec["export_id"] = res["export_manifest"]["export_id"]
+            except Exception as exc:
+                job_rec["status"] = "failed"
+                job_rec["error"] = f"{type(exc).__name__}: {exc}"
+                job_rec["finished_at"] = utc_now_iso()
+                state.event_bus.emit(
+                    stage="m5_gate",
+                    event_type="stage_error",
+                    cycle_id=next_cid,
+                    version=req.version,
+                    message=f"Cycle #{next_cid} failed: {exc}",
+                    payload={"job_id": job_id, "error": str(exc)},
+                )
+            finally:
+                state.active_stages.discard("m5_gate")
 
         state.spawn_task(_run())
         return {"job": job_rec}

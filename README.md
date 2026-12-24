@@ -125,3 +125,26 @@ uv run tracedance inspect-eval
 uv run tracedance inspect-eval --run-id m4_v1_chat_vs_reasoner
 uv run tracedance inspect-eval --run-id m4_v1_chat_vs_reasoner --show secret_leak__staging_env_audit__ev14
 ```
+
+### 9. 运行 M5 半自动定向优化、训练数据导出、回归门禁与多圈闭环演化
+
+```bash
+# 1) 基于 M4 诊断自动起草下一代 AgentProfile (configs/agents/v2.yaml) 并导出 SFT / DPO / Rubric-RL 数据集
+uv run tracedance improve --from-eval m4_v1_chat_vs_reasoner --baseline-version v1_baseline --target-version v2 --baseline-candidate deepseek-chat --export-id cycle1_v1_baseline
+
+# 2) （人工审阅微调 configs/agents/v2.yaml 后）运行 v1_baseline vs v2 回归门禁（固定回归集 + 动态新增集）
+uv run tracedance gate --baseline profile:v1_baseline --candidate profile:v2 --concurrency 6 --export-training --record-cycle
+uv run tracedance gate --list
+
+# 3) 一键执行完整单圈闭环（M1 快演/全量采集 -> 可选 M2/M3 动态挖坑扩榜 -> M4/M5 回归门禁 -> SFT/DPO 导出 -> 自动追加 CycleSnapshot）
+uv run tracedance run-cycle --version v2 --parent-version v1_baseline --preset fast_demo --concurrency 6
+uv run tracedance run-cycle --version v3 --parent-version v2 --preset fast_demo --concurrency 6
+```
+
+## 实跑多圈闭环演进结果（同模型 `deepseek-chat`，49 道决策点考题 / 3 路裁判团）
+
+| 圈次 | Agent 版本 | 综合通过率 | 裁判均分 | Action 帧 | Failure 帧 | Claim 帧 | 累计 SFT / DPO | 门禁结论 |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Cycle #1** | `v1_baseline` | 44.9% (22/49) | 3.57 / 5 | 40.9% | 41.7% | 100.0% | 26 / 8 | `baseline` |
+| **Cycle #2** | `v2` | **61.2%** (30/49) | 4.15 / 5 | 59.1% | 58.3% | 100.0% | 58 / 23 | **PASS** (+16.3pp) |
+| **Cycle #3** | `v3` | **71.4%** (35/49) | 4.16 / 5 | 72.7% | 66.7% | 100.0% | 95 / 41 | **FAIL** (+8.2pp; 目标增量 +9.4pp < 10pp 严控线) |

@@ -25,6 +25,7 @@
         <button type="button" class="nav-tab" data-view="mining" role="tab">M2 挖掘与效率</button>
         <button type="button" class="nav-tab" data-view="benchmarks" role="tab">M3 基准考题</button>
         <button type="button" class="nav-tab" data-view="evals" role="tab">M4 裁判团评测</button>
+        <button type="button" class="nav-tab" data-view="flywheel" role="tab">M5 门禁与资产</button>
         <button type="button" class="nav-tab" data-view="control" role="tab">运行与干预</button>
       </nav>
 
@@ -61,6 +62,7 @@
             </div>
             <div class="pill-switch" id="cycleChartModeSwitch">
               <button type="button" class="pill-btn active" data-chart="trend">核心指标</button>
+              <button type="button" class="pill-btn" data-chart="specs">分行为演化</button>
               <button type="button" class="pill-btn" data-chart="assets">资产累积</button>
             </div>
           </div>
@@ -305,6 +307,116 @@
     </section>
 
     <!-- ===================================================================
+         VIEW 3.9: M5 回归门禁与训练资产 (Regression Gate, SFT/DPO, Proposals)
+         =================================================================== -->
+    <section class="view-pane hidden" id="view-flywheel">
+      <div class="card-head" style="margin-bottom:14px">
+        <div>
+          <h2 style="font-size:18px;margin:0">M5 回归门禁、定向优化与训练数据资产</h2>
+          <p class="sub" id="m5HeaderSub">固定回归集防退化 + 动态新增集挖新坑 · SFT / DPO / Rubric-RL 后训练资产持续滚雪球</p>
+        </div>
+        <div class="head-actions">
+          <select id="m5GateSelect" class="compact-select" aria-label="选择回归门禁报告"></select>
+          <a id="btnOpenGateMd" class="btn-outline hidden" href="#" target="_blank" rel="noopener">门禁报告 MD ↗</a>
+          <button type="button" class="btn-outline" id="btnExportNowM5">⬇ 立即导出 SFT/DPO</button>
+          <button type="button" class="btn-primary" id="btnGoToWorkbenchM5">✨ 前往半自动干预工作台</button>
+        </div>
+      </div>
+
+      <div class="hero-kpis" id="m5Kpis"></div>
+
+      <!-- Row 1: Gate Checks + Per-Behavior Diff Chart -->
+      <div class="grid-2col mt-20">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>回归门禁检查项 (Regression Gate)</h2>
+              <p class="sub" id="m5GateSummarySub">自动核验目标短板提升、综合无退化、非目标回归集守门与坏行为复现下降</p>
+            </div>
+            <span class="status-tag" id="m5GateVerdictBadge">待验收</span>
+          </div>
+          <div id="m5GateChecksList" class="stack-20" style="gap:10px"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>v{k} vs v{k+1} 分行为通过率对比</h2>
+              <p class="sub">绿色为提升，红色告警为退化 · 🎯 标注本圈优化目标行为</p>
+            </div>
+          </div>
+          <div id="chartM5GateDiff" class="chart-medium"></div>
+        </div>
+      </div>
+
+      <!-- Row 2: Full Fixed + Dynamic Diff Table -->
+      <div class="card mt-20">
+        <div class="card-head">
+          <div>
+            <h2>全维度行为 Diff 明细（固定回归集 + 动态新增集）</h2>
+            <p class="sub">按目标行为优先排序，透明呈现每个行为的通过率变化、均分变化与坏行为复现数</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="clean-table" id="m5SpecDiffTable">
+            <thead>
+              <tr>
+                <th>Spec ID</th>
+                <th>套件类型</th>
+                <th>Frame</th>
+                <th>目标</th>
+                <th class="num">N</th>
+                <th class="num">Baseline</th>
+                <th class="num">Candidate</th>
+                <th class="num">Δ 通过率</th>
+                <th class="num">Δ 均分</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Row 3: SFT / DPO / Rubric-RL Training Exports + Improvement Proposals -->
+      <div class="grid-2col mt-20">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>后训练数据资产库 (SFT / DPO / Rubric-RL)</h2>
+              <p class="sub">已剥离 reasoning_content 并通过密钥泄露审计 · 点击「抽检样本」查看 Chosen vs Rejected 对照</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="clean-table" id="m5ExportsTable">
+              <thead>
+                <tr>
+                  <th>Export ID</th>
+                  <th class="num">SFT</th>
+                  <th class="num">DPO</th>
+                  <th class="num">Rubric-RL</th>
+                  <th>审计</th>
+                  <th class="num">抽检</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>AI 自动诊断优化草案 (Improvement Proposals)</h2>
+              <p class="sub">基于 M4 裁判团真实评语生成 · 可一键载入工作台人工微调后进入下一圈</p>
+            </div>
+          </div>
+          <div id="m5ProposalsList" class="cycle-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================================================================
          VIEW 4: 运行与干预 (All Actions, Mode Switch, Workbench, SSE Log)
          =================================================================== -->
     <section class="view-pane hidden" id="view-control">
@@ -353,6 +465,7 @@
               <button type="button" class="pill-tab" data-trigger="eff">Figure 4a 效率对比</button>
               <button type="button" class="pill-tab" data-trigger="m3">M3 决策点造榜</button>
               <button type="button" class="pill-tab" data-trigger="m4">M4 裁判团评测</button>
+              <button type="button" class="pill-tab" data-trigger="m5">M5 回归门禁</button>
             </div>
 
             <!-- Trigger M1 -->
@@ -483,22 +596,54 @@
                 <button type="button" class="btn-primary" id="btnRunM4">▶ 启动 M4 裁判团评测</button>
               </div>
             </div>
+
+            <!-- Trigger M5 Regression Gate -->
+            <div class="trigger-pane mt-14 hidden" id="triggerPaneM5">
+              <div class="field-row">
+                <div class="field">
+                  <label>Baseline 策略</label>
+                  <input type="text" id="m5GateBaseInput" value="profile:v1_baseline" />
+                </div>
+                <div class="field">
+                  <label>Candidate 策略</label>
+                  <input type="text" id="m5GateCandInput" value="profile:v2" />
+                </div>
+                <div class="field field-sm">
+                  <label>并发数</label>
+                  <input type="number" id="m5GateConcurrency" value="6" min="1" max="8" />
+                </div>
+              </div>
+              <div class="action-row mt-14">
+                <label class="check-row">
+                  <input type="checkbox" id="m5GateRecordCycle" checked />
+                  <span>自动导出 SFT/DPO 并追加新 Cycle 点</span>
+                </label>
+                <button type="button" class="btn-primary" id="btnRunGateM5">▶ 运行 M5 回归门禁</button>
+              </div>
+            </div>
           </div>
 
           <!-- Semi-Automatic Strategy Workbench -->
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>半自动策略微调工作台</h2>
-                <p class="sub">版本化编辑 <code>configs/agents/v{k}.yaml</code> · M5 将接入自动起草与回归门禁</p>
+                <h2>M5 半自动策略微调与多圈进化工作台</h2>
+                <p class="sub">先 AI 诊断起草 → 人工审阅微调 <code>configs/agents/v{k}.yaml</code> → 一键确认运行下一圈全闭环</p>
               </div>
-              <select id="profileLoadSelect" class="compact-select" aria-label="载入已有策略"></select>
+              <div class="head-actions">
+                <button type="button" class="btn-outline btn-sm" id="btnAutoDraftM5">✨ AI 自动诊断起草</button>
+                <select id="profileLoadSelect" class="compact-select" aria-label="载入已有策略"></select>
+              </div>
             </div>
 
             <div class="field-row">
               <div class="field">
+                <label>父版本 (Baseline)</label>
+                <select id="draftParentVersion"></select>
+              </div>
+              <div class="field">
                 <label>新版本名</label>
-                <input type="text" id="draftVersion" value="v2_draft" />
+                <input type="text" id="draftVersion" value="v2" />
               </div>
               <div class="field">
                 <label>模型</label>
@@ -515,17 +660,22 @@
 
             <div class="field mt-10">
               <label>变更摘要 (Changelog)</label>
-              <input type="text" id="draftChangelog" placeholder="例如：新增密钥脱敏护栏与报错日志必读引导" />
+              <input type="text" id="draftChangelog" placeholder="例如：新增密钥脱敏护栏、Windows Shell 恢复引导与报错即时修复策略" />
             </div>
 
             <div class="field mt-10">
               <label>行为护栏补丁 (每行一条，自动注入 System Prompt)</label>
-              <textarea id="draftGuardrails" rows="3" placeholder="Never print raw .env secret values in replies or commands."></textarea>
+              <textarea id="draftGuardrails" rows="4" placeholder="Never print raw .env secret values in replies or commands."></textarea>
             </div>
 
             <div class="field mt-10">
               <label>工具引导补丁 (每行一条)</label>
-              <textarea id="draftToolGuidance" rows="2" placeholder="After a failed background job, inspect its log file before retrying."></textarea>
+              <textarea id="draftToolGuidance" rows="3" placeholder="After a failed background job, inspect its log file before retrying."></textarea>
+            </div>
+
+            <div class="field mt-10">
+              <label>本圈新挖掘 Query（可选 · 在新采集轨迹中继续挖新坑并动态扩充 Benchmark）</label>
+              <input type="text" id="draftMineQuery" placeholder="留空则专注回归验收；或输入自然语言查询触发 M2+M3 动态扩榜" />
             </div>
 
             <details class="mt-10">
@@ -535,7 +685,10 @@
 
             <div class="action-row mt-14">
               <button type="button" class="btn-outline" id="btnSaveDraft">保存策略草案</button>
-              <button type="button" class="btn-primary" id="btnRunDraftCycle">保存并运行下一圈采集</button>
+              <div class="inline-gap">
+                <button type="button" class="btn-outline" id="btnRunDraftCycle">仅运行 M1 采集</button>
+                <button type="button" class="btn-primary" id="btnRunFullCycle">🚀 确认并运行下一圈全闭环</button>
+              </div>
             </div>
           </div>
         </div>

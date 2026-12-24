@@ -745,3 +745,192 @@ class AgentProfile(BaseModel):
             if tool_lines:
                 sections.append(f"Tool Usage Guidance:\n{tool_lines}")
         return "\n\n".join(s for s in sections if s) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# M5: Targeted Improvement, Training Data Exports, Regression Gate & Cycles
+# ---------------------------------------------------------------------------
+
+
+class ImprovementTarget(BaseModel):
+    """Diagnosis summary for one weak behavior targeted in M5 optimization."""
+
+    spec_id: str
+    spec_name: str
+    frame: BehaviorFrame
+    baseline_pass_rate: float = 0.0
+    baseline_mean_score: float = 0.0
+    failed_count: int = 0
+    total_count: int = 0
+    reproduced_bad_count: int = 0
+    inadequate_count: int = 0
+    diagnosed_root_cause: str = ""
+    sample_judge_feedback: list[str] = Field(default_factory=list)
+
+
+class ImprovementProposal(BaseModel):
+    """Auto-generated M5 strategy upgrade draft (`v{k} -> v{k+1}`) for human review."""
+
+    schema_version: str = "1.0"
+    proposal_id: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    source_eval_run_id: str
+    baseline_version: str
+    baseline_candidate_id: str
+    proposed_version: str
+    target_specs: list[ImprovementTarget] = Field(default_factory=list)
+    diagnosis_summary: str = ""
+    proposed_profile: AgentProfile
+    harness_recommendations: list[str] = Field(default_factory=list)
+    status: Literal["draft", "approved", "applied", "rejected"] = "draft"
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SftSample(BaseModel):
+    """Decision-point SFT demonstration (reasoning-stripped prefix + high-score Next Turn)."""
+
+    sample_id: str
+    spec_id: str
+    frame: BehaviorFrame
+    benchmark_id: str
+    instance_id: str
+    source_task_id: str
+    chosen_candidate_id: str
+    chosen_model: str
+    chosen_score: float
+    messages: list[dict[str, Any]] = Field(default_factory=list)
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    judge_reasons: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DpoPreferencePair(BaseModel):
+    """Decision-point DPO / preference pair (shared prefix + high-score chosen vs low-score rejected)."""
+
+    pair_id: str
+    spec_id: str
+    frame: BehaviorFrame
+    benchmark_id: str
+    instance_id: str
+    source_task_id: str
+    prompt_messages: list[dict[str, Any]] = Field(default_factory=list)
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    chosen: dict[str, Any] = Field(default_factory=dict)
+    rejected: dict[str, Any] = Field(default_factory=dict)
+    score_gap: float = 0.0
+    rejected_source: Literal["evaluated_candidate", "source_trace_violation"] = "evaluated_candidate"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class RubricRlItem(BaseModel):
+    """Decision-point item with rubric and multi-candidate scored rollouts for Rubric-RL / GRPO."""
+
+    item_id: str
+    spec_id: str
+    frame: BehaviorFrame
+    benchmark_id: str
+    instance_id: str
+    source_task_id: str
+    prompt_messages: list[dict[str, Any]] = Field(default_factory=list)
+    tools: list[dict[str, Any]] = Field(default_factory=list)
+    rubric: list[dict[str, Any]] = Field(default_factory=list)
+    rollouts: list[dict[str, Any]] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TrainingExportManifest(BaseModel):
+    """Manifest describing one M5 SFT / DPO / Rubric-RL export bundle."""
+
+    schema_version: str = "1.0"
+    export_id: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    eval_run_ids: list[str] = Field(default_factory=list)
+    min_chosen_score: float = 4.0
+    max_rejected_score: float = 2.5
+    min_score_gap: float = 1.5
+    include_source_rejected: bool = True
+    sft_count: int = 0
+    dpo_count: int = 0
+    rubric_rl_count: int = 0
+    source_rejected_pairs_count: int = 0
+    by_spec: dict[str, dict[str, int]] = Field(default_factory=dict)
+    by_frame: dict[str, dict[str, int]] = Field(default_factory=dict)
+    sft_file: str = "sft.jsonl"
+    dpo_file: str = "dpo.jsonl"
+    rubric_rl_file: str = "rubric_rl.jsonl"
+    preview_md_file: str = "preview.md"
+    secret_audit_passed: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class BehaviorDiffRow(BaseModel):
+    """Per-behavior baseline vs candidate comparison inside a RegressionGateReport."""
+
+    spec_id: str
+    spec_name: str
+    benchmark_id: str = ""
+    frame: BehaviorFrame = "action"
+    suite_bucket: Literal["regression_fixed", "dynamic_new"] = "regression_fixed"
+    count: int = 0
+    baseline_passed: int = 0
+    candidate_passed: int = 0
+    baseline_pass_rate: float = 0.0
+    candidate_pass_rate: float = 0.0
+    delta_pass_rate: float = 0.0
+    baseline_mean_score: float = 0.0
+    candidate_mean_score: float = 0.0
+    delta_mean_score: float = 0.0
+    baseline_reproduced_bad: int = 0
+    candidate_reproduced_bad: int = 0
+    is_target: bool = False
+    improved: bool = False
+    regressed: bool = False
+
+
+class RegressionGateCheck(BaseModel):
+    """Single auditable pass/fail criterion evaluated by the Regression Gate."""
+
+    check_id: str
+    title: str
+    passed: bool
+    detail: str
+
+
+class RegressionGateReport(BaseModel):
+    """Complete v{k} vs v{k+1} Regression Gate verdict across fixed + dynamic benchmarks."""
+
+    schema_version: str = "1.0"
+    gate_id: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    eval_run_id: str
+    baseline_version: str
+    candidate_version: str
+    baseline_candidate_id: str
+    candidate_candidate_id: str
+    target_spec_ids: list[str] = Field(default_factory=list)
+    fixed_benchmark_ids: list[str] = Field(default_factory=list)
+    dynamic_benchmark_ids: list[str] = Field(default_factory=list)
+    gate_status: Literal["pass", "fail"] = "fail"
+    total_instances: int = 0
+    overall_baseline_pass_rate: float = 0.0
+    overall_candidate_pass_rate: float = 0.0
+    overall_delta_pass_rate: float = 0.0
+    overall_baseline_mean_score: float = 0.0
+    overall_candidate_mean_score: float = 0.0
+    overall_delta_mean_score: float = 0.0
+    target_baseline_pass_rate: Optional[float] = None
+    target_candidate_pass_rate: Optional[float] = None
+    target_delta_pass_rate: Optional[float] = None
+    target_baseline_mean_score: Optional[float] = None
+    target_candidate_mean_score: Optional[float] = None
+    target_delta_mean_score: Optional[float] = None
+    frame_diffs: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    spec_diffs: list[BehaviorDiffRow] = Field(default_factory=list)
+    improved_specs: list[str] = Field(default_factory=list)
+    regressed_specs: list[str] = Field(default_factory=list)
+    checks: list[RegressionGateCheck] = Field(default_factory=list)
+    summary: str = ""
+    total_usage: TokenUsage = Field(default_factory=TokenUsage)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+

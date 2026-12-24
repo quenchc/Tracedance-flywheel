@@ -14,6 +14,12 @@ from tracedance_flywheel.catalog.specs import get_catalog_specs, load_saved_spec
 from tracedance_flywheel.config import AppConfig
 from tracedance_flywheel.dashboard.telemetry import CycleStore
 from tracedance_flywheel.evaluation.report import list_eval_runs, load_eval_run
+from tracedance_flywheel.flywheel.data_exporter import (
+    get_training_export_samples,
+    list_training_exports,
+)
+from tracedance_flywheel.flywheel.improver import list_proposals
+from tracedance_flywheel.flywheel.regression import list_gate_reports, load_gate_report
 from tracedance_flywheel.schema import (
     BenchmarkManifest,
     CycleSnapshot,
@@ -509,6 +515,56 @@ def get_eval_case_detail(
     }
 
 
+def load_flywheel_artifacts(config: AppConfig) -> dict[str, Any]:
+    """Load persisted M5 improvement proposals, regression gate reports, and training exports."""
+    proposals = list(reversed(list_proposals(config.proposals_dir)))
+    gates = list(reversed(list_gate_reports(config.gates_dir)))
+    exports = list(reversed(list_training_exports(config.training_exports_dir)))
+
+    cum_sft = sum(e.sft_count for e in exports)
+    cum_dpo = sum(e.dpo_count for e in exports)
+    cum_rl = sum(e.rubric_rl_count for e in exports)
+
+    return {
+        "proposals_count": len(proposals),
+        "gates_count": len(gates),
+        "exports_count": len(exports),
+        "cumulative_sft_samples": cum_sft,
+        "cumulative_dpo_pairs": cum_dpo,
+        "cumulative_rubric_rl_items": cum_rl,
+        "latest_gate_id": gates[0].gate_id if gates else None,
+        "latest_gate_status": gates[0].gate_status if gates else None,
+        "latest_export_id": exports[0].export_id if exports else None,
+        "proposals": [p.model_dump() for p in proposals],
+        "gates": [g.model_dump() for g in gates],
+        "exports": [e.model_dump() for e in exports],
+    }
+
+
+def get_gate_detail(config: AppConfig, gate_id: str) -> Optional[dict[str, Any]]:
+    gate_dir = config.gates_dir / gate_id
+    if not gate_dir.is_dir() or not (gate_dir / "gate_report.json").is_file():
+        return None
+    report = load_gate_report(gate_dir)
+    return {
+        "report": report.model_dump(),
+        "has_md_report": (gate_dir / "gate_report.md").is_file(),
+    }
+
+
+def get_export_detail(
+    config: AppConfig,
+    export_id: str,
+    *,
+    sft_limit: int = 12,
+    dpo_limit: int = 12,
+) -> Optional[dict[str, Any]]:
+    export_dir = config.training_exports_dir / export_id
+    if not export_dir.is_dir() or not (export_dir / "manifest.json").is_file():
+        return None
+    return get_training_export_samples(export_dir, sft_limit=sft_limit, dpo_limit=dpo_limit)
+
+
 def _select_eval_summary_for_cycle(
     config: AppConfig,
     *,
@@ -655,6 +711,26 @@ def build_cycle_snapshot_from_artifacts(
         meta["eval_candidate_id"] = selected_summary.candidate_id
         meta["eval_mean_score"] = selected_summary.mean_score
 
+    # Pull M5 exports & latest matching gate report if available
+    all_exports = list_training_exports(config.training_exports_dir)
+    cum_sft = sum(e.sft_count for e in all_exports)
+    cum_dpo = sum(e.dpo_count for e in all_exports)
+    latest_export = all_exports[-1] if all_exports else None
+
+    all_gates = list_gate_reports(config.gates_dir)
+    matching_gate = next(
+        (g for g in reversed(all_gates) if g.candidate_version == version),
+        None,
+    )
+    resolved_gate_status = (
+        matching_gate.gate_status
+        if matching_gate is not None
+        else ("baseline" if cycle_id == 1 else "pending")
+    )
+    if matching_gate is not None:
+        meta["gate_id"] = matching_gate.gate_id
+        meta["delta_pass_rate"] = matching_gate.overall_delta_pass_rate
+
     return CycleSnapshot(
         cycle_id=cycle_id,
         version=version,
@@ -677,7 +753,11 @@ def build_cycle_snapshot_from_artifacts(
         frame_scores=frame_scores,
         spec_pass_rates=spec_pass_rates,
         failure_attribution=failure_attribution,
-        gate_status="baseline" if cycle_id == 1 else "pending",
+        gate_status=resolved_gate_status,
+        sft_samples_count=latest_export.sft_count if latest_export else 0,
+        dpo_pairs_count=latest_export.dpo_count if latest_export else 0,
+        cumulative_sft_samples=cum_sft,
+        cumulative_dpo_pairs=cum_dpo,
         optimization_summary=summary_text,
         total_usage=total_usage,
         metadata=meta,
@@ -750,9 +830,24 @@ def compute_flywheel_stages(
             if parts
             else f"{evals['eval_runs_count']} 轮评测"
         )
-    exports_exist = config.training_exports_dir.is_dir() and any(
-        p.name != ".gitkeep" for p in config.training_exports_dir.iterdir()
-    )
+    flywheel = load_flywheel_artifacts(config)
+    m5_done = flywheel["gates_count"] > 0 or flywheel["exports_count"] > 0
+    if flywheel["gates_count"] > 0:
+        latest_g = flywheel["gates"][0]
+        g_badge = "PASS" if latest_g["gate_status"] == "pass" else "FAIL"
+        m5_metric = (
+            f"Gate {g_badge} ({latest_g['overall_delta_pass_rate']*100:+.1f}pp) · "
+            f"{flywheel['cumulative_sft_samples']} SFT / {flywheel['cumulative_dpo_pairs']} DPO"
+        )
+    elif flywheel["exports_count"] > 0:
+        m5_metric = (
+            f"{flywheel['cumulative_sft_samples']} SFT / {flywheel['cumulative_dpo_pairs']} DPO · "
+            f"{flywheel['proposals_count']} 草案"
+        )
+    elif flywheel["proposals_count"] > 0:
+        m5_metric = f"{flywheel['proposals_count']} 份优化草案待验收"
+    else:
+        m5_metric = "就绪 · 可自动起草与门禁"
 
     return [
         {
@@ -802,8 +897,8 @@ def compute_flywheel_stages(
             "status": (
                 "running"
                 if ("m5_improve" in active or "m5_gate" in active)
-                else ("completed" if exports_exist else "planned")
+                else ("completed" if m5_done else "ready")
             ),
-            "metric_label": "待 M5 激活（已预留干预工作台）" if not exports_exist else "已完成闭环",
+            "metric_label": m5_metric,
         },
     ]

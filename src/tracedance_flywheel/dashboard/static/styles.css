@@ -300,6 +300,7 @@ code {
 .kpi-num.green { color: var(--green); }
 .kpi-num.cyan { color: var(--accent); }
 .kpi-num.amber { color: var(--amber); }
+.kpi-num.rose { color: var(--rose); }
 
 .kpi-foot {
   font-size: 12px;
