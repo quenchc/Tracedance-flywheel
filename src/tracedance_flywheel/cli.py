@@ -1327,6 +1327,8 @@ def _cmd_eval(args: argparse.Namespace) -> int:
                 pass_threshold=args.pass_threshold,
                 concurrency=args.concurrency,
                 max_instances_per_benchmark=args.max_instances_per_benchmark,
+                eval_temperature=args.temperature,
+                use_latest_spec_rubrics=args.use_latest_spec_rubrics,
                 on_phase=_on_phase,
                 on_progress=_on_prog,
             )
@@ -1697,6 +1699,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             message=f"[Gate/{phase}] {msg}",
         )
 
+    ood_report = load_eval_run(cfg.eval_runs_dir / args.ood_eval) if args.ood_eval else None
     gate, eval_report, gate_dir = asyncio.run(
         run_regression_gate(
             cfg,
@@ -1712,6 +1715,10 @@ def _cmd_gate(args: argparse.Namespace) -> int:
             concurrency=args.concurrency,
             judge_limit=args.judge_limit,
             max_instances_per_benchmark=args.max_instances_per_benchmark,
+            eval_temperature=args.temperature,
+            use_latest_spec_rubrics=args.use_latest_spec_rubrics,
+            ood_eval_report=ood_report,
+            min_ood_retention_rate=args.min_ood_retention,
             on_phase=_on_phase,
             on_progress=_on_prog,
         )
@@ -1907,6 +1914,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--concurrency", type=int, default=4, help="Max concurrent continuation / judge API requests")
     p_eval.add_argument("--max-instances-per-benchmark", type=int, default=None, help="Optional cap per benchmark for quick smoke tests")
     p_eval.add_argument("--judge-limit", type=int, default=None, help="Optional limit on number of judges from judge_panel")
+    p_eval.add_argument("--temperature", type=float, default=None, help="Override continuation temperature for non-reasoner candidates (e.g. 0.0 for deterministic eval)")
+    p_eval.add_argument("--use-latest-spec-rubrics", action="store_true", help="Load latest rubrics from catalog/data/specs in memory without modifying benchmark files")
     p_eval.add_argument("--record-cycle", action="store_true", help="Write evaluation metrics into CycleSnapshot in data/flywheel/cycles.jsonl")
     p_eval.add_argument("--cycle-id", type=int, default=None, help="Optional explicit cycle_id when --record-cycle is set")
 
@@ -1949,6 +1958,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gate.add_argument("--concurrency", type=int, default=6, help="Concurrent evaluation calls (default: 6)")
     p_gate.add_argument("--judge-limit", type=int, default=None, help="Optional cap on judges from judge_panel")
     p_gate.add_argument("--max-instances-per-benchmark", type=int, default=None, help="Optional cap per benchmark")
+    p_gate.add_argument("--temperature", type=float, default=0.0, help="Continuation temperature for deterministic gate eval (default: 0.0)")
+    p_gate.add_argument("--use-latest-spec-rubrics", action="store_true", help="Load latest rubrics from catalog/data/specs in memory")
+    p_gate.add_argument("--ood-eval", default=None, help="Optional Held-out OOD eval run_id for P0 OOD gain retention check")
+    p_gate.add_argument("--min-ood-retention", type=float, default=0.70, help="Minimum OOD gain retention rate (default: 0.70)")
     p_gate.add_argument("--export-training", action="store_true", help="Also export SFT/DPO/Rubric-RL datasets from this gate evaluation")
     p_gate.add_argument("--record-cycle", action="store_true", help="Append CycleSnapshot to data/flywheel/cycles.jsonl")
     p_gate.add_argument("--cycle-id", type=int, default=None, help="Explicit cycle_id when --record-cycle is set")

@@ -63,6 +63,25 @@ Respond with a single valid JSON object matching this schema:
 }"""
 
 
+_OOD_ID_RE = re.compile(r"(?:^|_)ood(?:_|$)", re.I)
+
+
+def is_ood_benchmark_id(benchmark_id: str) -> bool:
+    """Return True if a benchmark_id belongs to the read-only Held-out OOD suite."""
+    return bool(_OOD_ID_RE.search(benchmark_id.strip()))
+
+
+def assert_dev_only_eval_report(eval_report: EvalRunReport) -> None:
+    """P0 Anti-Leakage Lock: forbid the M5 improver from reading Held-out OOD benchmarks."""
+    ood_bms = [bm for bm in eval_report.benchmark_ids if is_ood_benchmark_id(bm)]
+    if eval_report.suite_version.lower().startswith("ood") or ood_bms:
+        raise ValueError(
+            "Held-out OOD anti-leakage violation: `generate_improvement_proposal` cannot consume "
+            f"OOD eval report `{eval_report.run_id}` (suite_version={eval_report.suite_version!r}, "
+            f"ood_benchmarks={ood_bms}). Use Dev benchmarks only."
+        )
+
+
 def infer_next_version_name(baseline_version: str) -> str:
     """Derive a clean next version tag (e.g. `v1_baseline` -> `v2`, `v2` -> `v3`)."""
     m = re.match(r"^v(\d+)(?:[_\-].*)?$", baseline_version.strip(), re.I)
@@ -357,6 +376,7 @@ async def generate_improvement_proposal(
 
     Returns `(proposal, proposal_json_path, profile_yaml_path)`.
     """
+    assert_dev_only_eval_report(eval_report)
     baseline_profile = (
         load_agent_profile(config.agents_dir, baseline_version)
         or ensure_baseline_profile(config.agents_dir)

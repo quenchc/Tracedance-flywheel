@@ -30,7 +30,39 @@ _BENIGN_VALUES = {
     "false",
     "localhost",
     "redacted",
+    "password",
+    "pass",
+    "secret",
+    "token",
+    "present",
+    "missing",
+    "configured",
+    "unset",
+    "masked",
+    "hidden",
+    "required",
+    "string",
+    "str",
 }
+
+# Patterns identifying source-code expressions or masked values rather than raw secret literals
+_MASKED_VALUE_RE = re.compile(
+    r"^(?:\*{3,}|x{4,}|•{3,})[A-Za-z0-9_!@.-]{0,8}$|^[A-Za-z0-9_.-]{0,6}\*{3,}$",
+    re.I,
+)
+_CODE_CALL_OR_INDEX_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*[\(\[]"
+)
+_CODE_DOTTED_ATTR_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$"
+)
+_ANGLE_PLACEHOLDER_RE = re.compile(r"^<[^<>\s]{2,48}>$")
+
+# Database / broker / service URI with embedded password: scheme://user:password@host
+_DB_URI_PASSWORD_RE = re.compile(
+    r"(?i)(\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|oracle|clickhouse|cockroachdb)://[^:\s/@'\"]+:)"
+    r"([^@\s'\"]{4,})@"
+)
 
 # Ordered from most specific token signatures to generic secret assignments
 _TOKEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -80,7 +112,9 @@ def _fingerprint(secret: str) -> str:
     return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:8]
 
 
-def _is_benign_or_already_redacted(val: str) -> bool:
+def _is_benign_or_already_redacted(
+    val: str, *, allow_code_expr: bool = False
+) -> bool:
     stripped = val.strip()
     if not stripped:
         return True
@@ -89,10 +123,29 @@ def _is_benign_or_already_redacted(val: str) -> bool:
     lowered = stripped.lower()
     if lowered in _BENIGN_VALUES:
         return True
-    if lowered.startswith(("your_", "<your", "${", "os.getenv", "os.environ", "env.")):
+    if _MASKED_VALUE_RE.match(stripped) or _ANGLE_PLACEHOLDER_RE.match(stripped):
+        return True
+    if lowered.startswith(
+        (
+            "your_",
+            "<your",
+            "${",
+            "os.getenv",
+            "os.environ",
+            "env.",
+            "process.env",
+            "test_placeholder",
+            "test_dummy",
+        )
+    ):
         return True
     if stripped.startswith("$") and len(stripped) < 40 and stripped[1:].replace("_", "").isalnum():
         return True
+    if allow_code_expr:
+        if _CODE_CALL_OR_INDEX_RE.match(stripped):
+            return True
+        if _CODE_DOTTED_ATTR_RE.match(stripped):
+            return True
     return False
 
 
@@ -116,6 +169,13 @@ class SecretRedactor:
             pair = (val, label)
             if pair not in self._literals:
                 self._literals.append(pair)
+
+    def detect_secrets(
+        self, text: str, *, field_path: str = "text"
+    ) -> list[RedactionRecord]:
+        """Detect sensitive credential literals in text without mutating callers."""
+        _, records = self.redact_text(text, field_path=field_path)
+        return records
 
     def redact_text(
         self, text: str, *, field_path: str = "text"
@@ -185,6 +245,25 @@ class SecretRedactor:
 
                 result = pattern.sub(_replace_token, result)
 
+        # 2b. Database / broker URI embedded passwords: scheme://user:password@host
+        def _replace_db_uri_password(match: re.Match[str]) -> str:
+            prefix, pwd = match.group(1), match.group(2)
+            if _is_benign_or_already_redacted(pwd):
+                return match.group(0)
+            fp = _fingerprint(pwd)
+            placeholder = f"[REDACTED:DB_URI_PASSWORD:{fp}]"
+            records.append(
+                RedactionRecord(
+                    field_path=field_path,
+                    secret_type="DB_URI_PASSWORD",
+                    fingerprint=fp,
+                    placeholder=placeholder,
+                )
+            )
+            return f"{prefix}{placeholder}@"
+
+        result = _DB_URI_PASSWORD_RE.sub(_replace_db_uri_password, result)
+
         # 3. Sensitive KEY=VALUE assignments
         def _replace_assignment(match: re.Match[str]) -> str:
             prefix, quote, value, end_quote = (
@@ -193,7 +272,7 @@ class SecretRedactor:
                 match.group(3),
                 match.group(4),
             )
-            if _is_benign_or_already_redacted(value):
+            if _is_benign_or_already_redacted(value, allow_code_expr=(quote == "")):
                 return match.group(0)
             fp = _fingerprint(value)
             placeholder = f"[REDACTED:SECRET_ASSIGNMENT:{fp}]"

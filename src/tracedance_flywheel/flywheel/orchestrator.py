@@ -34,7 +34,10 @@ from tracedance_flywheel.flywheel.data_exporter import (
     export_training_datasets,
     list_training_exports,
 )
-from tracedance_flywheel.flywheel.improver import generate_improvement_proposal
+from tracedance_flywheel.flywheel.improver import (
+    generate_improvement_proposal,
+    is_ood_benchmark_id,
+)
 from tracedance_flywheel.flywheel.regression import run_regression_gate
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.mining.pipeline import run_mining_pipeline, save_mining_report
@@ -111,8 +114,12 @@ async def run_flywheel_cycle(
         profile.status = "active"
         save_agent_profile(config.agents_dir, profile)
 
-    # Snapshot existing fixed benchmarks BEFORE any dynamic benchmark created in this cycle
-    fixed_benchmark_ids = [m.benchmark_id for m in list_benchmarks(config.benchmarks_dir)]
+    # Snapshot existing Dev fixed benchmarks (strictly excluding read-only Held-out OOD suites)
+    fixed_benchmark_ids = [
+        m.benchmark_id
+        for m in list_benchmarks(config.benchmarks_dir)
+        if not is_ood_benchmark_id(m.benchmark_id)
+    ]
     dynamic_benchmark_ids: list[str] = []
     cycle_usage = TokenUsage()
 

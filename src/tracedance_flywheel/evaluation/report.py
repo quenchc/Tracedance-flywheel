@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from tracedance_flywheel.benchmark.builder import list_benchmarks, load_benchmark
+from tracedance_flywheel.catalog.specs import load_spec_by_id
 from tracedance_flywheel.config import AppConfig, JudgeConfig
 from tracedance_flywheel.evaluation.judge import run_judge_panel
 from tracedance_flywheel.evaluation.runner import (
@@ -603,6 +604,8 @@ async def run_full_m4_evaluation(
     pass_threshold: float = 4.0,
     concurrency: int = 4,
     max_instances_per_benchmark: Optional[int] = None,
+    eval_temperature: Optional[float] = None,
+    use_latest_spec_rubrics: bool = False,
     client: Optional[DeepSeekClient] = None,
     on_phase: Optional[Callable[[str, str], None]] = None,
     on_progress: Optional[Callable[[str, int, int, str, Optional[TokenUsage]], None]] = None,
@@ -623,7 +626,16 @@ async def run_full_m4_evaluation(
     else:
         selected_manifests = all_manifests
 
-    resolved_candidates = candidates or default_comparison_candidates(config)
+    resolved_candidates = list(candidates or default_comparison_candidates(config))
+    if eval_temperature is not None:
+        resolved_candidates = [
+            (
+                c
+                if "reasoner" in c.model.lower()
+                else c.model_copy(update={"temperature": eval_temperature})
+            )
+            for c in resolved_candidates
+        ]
     resolved_judges = judges or list(config.roles.judge_panel)
     if not resolved_judges:
         raise ValueError("No judges configured in `roles.judge_panel`.")
@@ -645,6 +657,14 @@ async def run_full_m4_evaluation(
     for manifest in selected_manifests:
         bm_dir = config.benchmarks_dir / manifest.benchmark_id
         _m, rubric_data, instances = load_benchmark(bm_dir)
+        if use_latest_spec_rubrics:
+            try:
+                latest_spec = load_spec_by_id(manifest.spec_id, specs_dir=config.specs_dir)
+                rubric_data = dict(rubric_data)
+                rubric_data["description"] = latest_spec.description
+                rubric_data["rubric"] = [lv.model_dump() for lv in latest_spec.rubric]
+            except Exception:
+                pass
         if max_instances_per_benchmark is not None:
             instances = instances[:max_instances_per_benchmark]
         for inst in instances:
@@ -721,6 +741,8 @@ async def run_full_m4_evaluation(
         metadata={
             "max_instances_per_benchmark": max_instances_per_benchmark,
             "concurrency": concurrency,
+            "eval_temperature": eval_temperature,
+            "use_latest_spec_rubrics": use_latest_spec_rubrics,
         },
     )
     md_text = render_markdown_report(report, instances_by_id=instances_by_id)

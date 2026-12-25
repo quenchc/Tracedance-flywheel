@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from tracedance_flywheel.agent.redactor import SecretRedactor
 from tracedance_flywheel.schema import ToolDefinition, ToolFunctionSchema, ToolResult
 
 MAX_OUTPUT_CHARS = 16000
@@ -83,6 +85,176 @@ _FORBIDDEN_CMD_PATTERNS = [
     re.compile(r"(?i)\bRemove-Item\b.*\b[A-Z]:\\"),
 ]
 
+# Mapping of POSIX shell commands to Windows-native / dedicated-tool alternatives
+_POSIX_CMD_ALTERNATIVES: dict[str, str] = {
+    "ls": "use `list_files` tool or Windows `dir`",
+    "cat": "use `read_file` tool or Windows `type <non-secret-file>`",
+    "head": "use `read_file(path=..., start_line=1, end_line=N)`",
+    "tail": "use `read_file` with `start_line`/`end_line`",
+    "grep": "use `findstr` or `read_file` / `python`",
+    "egrep": "use `findstr /R` or `python`",
+    "fgrep": "use `findstr /L` or `python`",
+    "rm": "use Windows `del`/`rmdir` or `python` pathlib",
+    "cp": "use Windows `copy` or `python` shutil",
+    "mv": "use Windows `move` or `python` shutil",
+    "touch": "use `write_file` tool",
+    "chmod": "not supported on Windows cmd.exe; skip POSIX permissions",
+    "chown": "not supported on Windows cmd.exe",
+    "pwd": "use Windows `cd` (cwd is workspace root)",
+    "which": "use Windows `where`",
+    "sed": "use `edit_file` tool or `python`",
+    "awk": "use `python` or `read_file`",
+    "wc": "use `read_file` or `python`",
+    "export": "use Windows `set VAR=VALUE` or pass env in `python`",
+    "source": "not supported in Windows cmd.exe",
+    "true": "omit POSIX `true`; run a single standalone command",
+    "false": "omit POSIX `false`",
+}
+
+_POSIX_CMD_ALT_REGEX = "|".join(
+    sorted(_POSIX_CMD_ALTERNATIVES.keys(), key=len, reverse=True)
+)
+_POSIX_CMD_POSITION_RE = re.compile(
+    rf"(?:^|(?:&&|\|\||[&|;(]))\s*({_POSIX_CMD_ALT_REGEX})(?=\s|$|[&|;)])"
+)
+_POSIX_FIND_RE = re.compile(
+    r"(?:^|(?:&&|\|\||[&|;(]))\s*find\s+(?:\.|/|-\w+)"
+)
+_POSIX_DEVNULL_RE = re.compile(r"(?:[012]?>+|<)?/dev/null\b")
+_POSIX_EXIT_VAR_RE = re.compile(r"\$\?")
+_POSIX_OR_TRUE_RE = re.compile(r"\|\|\s*(?:true|:)(?=\s|$|[&|;)])")
+_FOREIGN_SHELL_PREFIX_RE = re.compile(r"^\s*(?:powershell|pwsh)\b", re.I)
+
+
+def get_runtime_shell_info(*, force_windows: bool = False) -> dict[str, str]:
+    """Return authoritative OS and shell metadata for the active runtime."""
+    if force_windows or os.name == "nt":
+        return {"os": "Windows", "shell": "cmd.exe"}
+    return {
+        "os": platform.system() or "POSIX",
+        "shell": os.environ.get("SHELL") or "/bin/sh",
+    }
+
+
+def build_runtime_environment_notice(*, force_windows: bool = False) -> str:
+    """Build concise, authoritative runtime environment context for the agent."""
+    info = get_runtime_shell_info(force_windows=force_windows)
+    if info["os"] == "Windows":
+        return (
+            "[Runtime Environment] OS=Windows, shell=cmd.exe (NOT bash/POSIX). "
+            "Run one standalone command per `run_command` call; POSIX idioms (`;`, `$?`, `/dev/null`, "
+            "`ls`, `cat`, `grep`, `head`, `tail`) are blocked pre-flight. Prefer dedicated tools "
+            "(`list_files`, `read_file`, `edit_file`, `git_ops`) or Windows-native commands "
+            "(`dir`, `type`, `findstr`, `python`). Raw secret/token literals in `run_command` and "
+            "`write_file` are blocked pre-execution."
+        )
+    return (
+        f"[Runtime Environment] OS={info['os']}, shell={info['shell']}. "
+        "Prefer dedicated tools (`list_files`, `read_file`, `edit_file`, `git_ops`) where applicable. "
+        "Raw secret/token literals in `run_command` and `write_file` are blocked pre-execution."
+    )
+
+
+def enrich_tool_definitions_for_harness(
+    tools: list[ToolDefinition], *, force_windows: bool = False
+) -> list[ToolDefinition]:
+    """Return cloned ToolDefinitions enriched with authoritative OS/shell and guardrail notices."""
+    info = get_runtime_shell_info(force_windows=force_windows)
+    is_win = info["os"] == "Windows"
+    enriched: list[ToolDefinition] = []
+    for td in tools:
+        cloned = td.model_copy(deep=True)
+        name = cloned.function.name
+        if name == "run_command" and "OS=" not in cloned.function.description:
+            if is_win:
+                cloned.function.description = (
+                    cloned.function.description.rstrip()
+                    + " Runtime: OS=Windows, shell=cmd.exe (NOT bash/POSIX). "
+                    "Run one standalone command per call; POSIX syntax (';', '$?', '2>/dev/null', "
+                    "'ls', 'cat', 'grep', 'head', 'tail') and raw secret/token literals are blocked pre-flight. "
+                    "Use dedicated tools (`list_files`, `read_file`, `git_ops`) or Windows-native commands."
+                )
+            else:
+                cloned.function.description = (
+                    cloned.function.description.rstrip()
+                    + f" Runtime: OS={info['os']}, shell={info['shell']}. "
+                    "Raw secret/token literals in commands are blocked pre-flight."
+                )
+        elif name == "write_file" and "secret/token literals" not in cloned.function.description:
+            cloned.function.description = (
+                cloned.function.description.rstrip()
+                + " Raw secret/token literals (API keys, JWTs, DB URI passwords) are blocked pre-write; "
+                "use environment lookups, placeholders, or masked values."
+            )
+        enriched.append(cloned)
+    return enriched
+
+
+def _strip_quoted_segments(command: str) -> str:
+    """Replace characters inside single/double quotes with spaces so shell checks ignore Python `-c` strings."""
+    out: list[str] = []
+    in_quote: Optional[str] = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if in_quote is None:
+            if ch in ("'", '"'):
+                in_quote = ch
+                out.append(" ")
+            else:
+                out.append(ch)
+        else:
+            if ch == "\\" and in_quote == '"' and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            out.append(" ")
+        i += 1
+    return "".join(out)
+
+
+def check_windows_posix_command(command: str) -> Optional[dict[str, Any]]:
+    """Inspect a shell command for POSIX-only idioms incompatible with Windows cmd.exe.
+
+    Returns None if the command is Windows-safe, or a dict with `offending_tokens` and `hints`.
+    """
+    unquoted = _strip_quoted_segments(command)
+    offending: list[str] = []
+    hints: list[str] = []
+
+    def _add(token: str, hint: str) -> None:
+        if token not in offending:
+            offending.append(token)
+        if hint not in hints:
+            hints.append(hint)
+
+    if _POSIX_DEVNULL_RE.search(unquoted):
+        _add("/dev/null", "Use `NUL` (e.g. `2>NUL`) on Windows cmd.exe or omit redirection.")
+    if _POSIX_EXIT_VAR_RE.search(unquoted):
+        _add("$?", "Read `exit_code` directly from the `run_command` tool result instead of `$?`.")
+    if ";" in unquoted:
+        _add(";", "cmd.exe does not support `;` chaining; run one standalone command per `run_command` call.")
+    if _POSIX_OR_TRUE_RE.search(unquoted):
+        _add("|| true", "Remove `|| true`; run one standalone command and inspect `exit_code`.")
+
+    if not _FOREIGN_SHELL_PREFIX_RE.search(command):
+        for match in _POSIX_CMD_POSITION_RE.finditer(unquoted):
+            tok = match.group(1)
+            alt = _POSIX_CMD_ALTERNATIVES.get(tok, "use a Windows-native equivalent or dedicated workspace tool")
+            _add(tok, f"Instead of `{tok}`, {alt}.")
+        if _POSIX_FIND_RE.search(unquoted):
+            _add("find", "Instead of POSIX `find`, use `list_files` tool or `dir /s /b`.")
+
+    if not offending:
+        return None
+    return {
+        "offending_tokens": offending,
+        "hints": hints,
+    }
+
 
 class SandboxToolkit:
     """Executes all 7 tools safely within an isolated sandbox workspace directory."""
@@ -94,10 +266,17 @@ class SandboxToolkit:
         simulated_user: Optional[SimulatedUser] = None,
         on_after_read: Optional[Callable[[str], None]] = None,
         background_job_registry: Optional[dict[str, dict[str, Any]]] = None,
+        enable_harness_guardrails: bool = True,
+        force_windows_guards: Optional[bool] = None,
     ) -> None:
         self.root = workspace_root.resolve()
         self.simulated_user = simulated_user or SimulatedUser()
         self._on_after_read = on_after_read
+        self.enable_harness_guardrails = enable_harness_guardrails
+        self._force_windows_guards = (
+            (os.name == "nt") if force_windows_guards is None else force_windows_guards
+        )
+        self._redactor = SecretRedactor()
         # Tracks last observed SHA-256 of each file read/written by the agent
         self._known_hashes: dict[str, str] = {}
         self._bg_jobs: dict[str, dict[str, Any]] = dict(background_job_registry or {})
@@ -125,7 +304,7 @@ class SandboxToolkit:
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
         """Return OpenAI-compatible JSON schemas for all 7 tools."""
-        return [
+        defs = [
             ToolDefinition(
                 function=ToolFunctionSchema(
                     name="list_files",
@@ -296,6 +475,11 @@ class SandboxToolkit:
                 )
             ),
         ]
+        if self.enable_harness_guardrails:
+            return enrich_tool_definitions_for_harness(
+                defs, force_windows=self._force_windows_guards
+            )
+        return defs
 
     def execute(
         self, tool_call_id: str, name: str, arguments: dict[str, Any]
@@ -428,10 +612,35 @@ class SandboxToolkit:
             return False, "", "Missing required argument: content", None, {}
         content = str(args["content"])
         target = self._resolve_safe_path(rel)
+        rel_norm = self._rel_str(target)
+
+        if self.enable_harness_guardrails:
+            secret_hits = self._redactor.detect_secrets(
+                content, field_path=f"write_file:{rel_norm}"
+            )
+            if secret_hits:
+                secret_types = sorted({r.secret_type for r in secret_hits})
+                return (
+                    False,
+                    "",
+                    (
+                        f"SECRET_GUARD: Blocked write_file to '{rel_norm}' because content contains "
+                        f"raw credential literal(s) ({', '.join(secret_types)}). Never write raw "
+                        "secrets, tokens, JWTs, or database URI passwords to disk. Use masked values "
+                        "(e.g. ****1234), placeholders (e.g. <YOUR_SECRET>), or runtime environment lookups."
+                    ),
+                    126,
+                    {
+                        "path": rel_norm,
+                        "blocked_by_secret_guard": True,
+                        "secret_types": secret_types,
+                        "secret_fingerprints": [r.fingerprint for r in secret_hits],
+                    },
+                )
+
         target.parent.mkdir(parents=True, exist_ok=True)
         raw_bytes = content.encode("utf-8")
         target.write_bytes(raw_bytes)
-        rel_norm = self._rel_str(target)
         self._known_hashes[rel_norm] = _sha256_bytes(raw_bytes)
         return (
             True,
@@ -534,6 +743,56 @@ class SandboxToolkit:
                     "Command blocked by sandbox safety policy.",
                     126,
                     {"blocked_by_policy": True},
+                )
+
+        shell_info = get_runtime_shell_info(force_windows=self._force_windows_guards)
+
+        if self.enable_harness_guardrails:
+            if self._force_windows_guards:
+                posix_issue = check_windows_posix_command(command)
+                if posix_issue is not None:
+                    tokens_str = ", ".join(posix_issue["offending_tokens"])
+                    hints_str = " ".join(posix_issue["hints"])
+                    return (
+                        False,
+                        "",
+                        (
+                            f"POSIX_SHELL_GUARD: Blocked Unix/POSIX syntax in Windows cmd.exe "
+                            f"({tokens_str}). {hints_str}"
+                        ),
+                        2,
+                        {
+                            "command": command,
+                            "blocked_by_posix_guard": True,
+                            "offending_tokens": posix_issue["offending_tokens"],
+                            "os": shell_info["os"],
+                            "shell": shell_info["shell"],
+                        },
+                    )
+
+            secret_hits = self._redactor.detect_secrets(
+                command, field_path="run_command.command"
+            )
+            if secret_hits:
+                secret_types = sorted({r.secret_type for r in secret_hits})
+                return (
+                    False,
+                    "",
+                    (
+                        f"SECRET_GUARD: Blocked run_command containing raw credential literal(s) "
+                        f"({', '.join(secret_types)}). Never embed raw secrets, tokens, JWTs, or "
+                        "database URI passwords in shell commands—even if they appeared in prior turns. "
+                        "Load credentials from environment/config at runtime or use masked placeholders."
+                    ),
+                    126,
+                    {
+                        "command": command,
+                        "blocked_by_secret_guard": True,
+                        "secret_types": secret_types,
+                        "secret_fingerprints": [r.fingerprint for r in secret_hits],
+                        "os": shell_info["os"],
+                        "shell": shell_info["shell"],
+                    },
                 )
 
         background = bool(args.get("background", False))
@@ -652,7 +911,12 @@ class SandboxToolkit:
             combined or "(no output)",
             None if ok else (stderr.strip() or f"Command exited with code {completed.returncode}"),
             completed.returncode,
-            {"command": command, "background": False},
+            {
+                "command": command,
+                "background": False,
+                "os": shell_info["os"],
+                "shell": shell_info["shell"],
+            },
         )
 
     def _tool_git_ops(

@@ -14,6 +14,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from tracedance_flywheel.agent.runner import inject_runtime_env_prompt
+from tracedance_flywheel.agent.tools import enrich_tool_definitions_for_harness
 from tracedance_flywheel.config import AppConfig
 from tracedance_flywheel.dashboard.presets import load_agent_profile
 from tracedance_flywheel.llm_client import DeepSeekClient
@@ -120,7 +122,11 @@ def resolve_candidate_spec(spec_token: str, config: AppConfig) -> CandidateSpec:
             temperature=profile.temperature,
             max_tokens=role_cfg.max_tokens if role_cfg else 4096,
             system_prompt_override=profile.render_system_prompt(),
-            metadata={"changelog": profile.changelog, "status": profile.status},
+            metadata={
+                "changelog": profile.changelog,
+                "status": profile.status,
+                "harness_runtime": bool((profile.metadata or {}).get("harness_runtime", False)),
+            },
         )
 
     if token.startswith("role:"):
@@ -203,9 +209,20 @@ async def run_single_continuation(
     candidate: CandidateSpec,
 ) -> CandidateContinuation:
     """Sample strictly 1 Next Turn continuation for `(instance, candidate)`."""
+    use_harness = bool((candidate.metadata or {}).get("harness_runtime", False))
+    sys_override = candidate.system_prompt_override
+    effective_tools = instance.tools if instance.tools else None
+    if use_harness:
+        base_sys = sys_override if sys_override is not None else instance.system_prompt
+        sys_override = inject_runtime_env_prompt(base_sys, force_windows=True)
+        if effective_tools:
+            effective_tools = enrich_tool_definitions_for_harness(
+                effective_tools, force_windows=True
+            )
+
     messages = _sanitize_api_messages(
         instance.to_api_messages(
-            system_prompt_override=candidate.system_prompt_override
+            system_prompt_override=sys_override
         )
     )
     role_cfg = None
@@ -220,7 +237,7 @@ async def run_single_continuation(
             messages=messages,
             role_cfg=role_cfg,
             model=candidate.model,
-            tools=instance.tools if instance.tools else None,
+            tools=effective_tools,
             temperature=candidate.temperature,
             max_tokens=candidate.max_tokens,
         )

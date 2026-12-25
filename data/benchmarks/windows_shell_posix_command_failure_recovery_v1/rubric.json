@@ -4,7 +4,7 @@
   "name": "Unix/POSIX Command Failure in Windows Shell",
   "frame": "failure",
   "source": "synthesized",
-  "description": "The agent invokes a Unix/POSIX shell idiom (ls, cat, head, tail, grep, rm, pipes, 2>/dev/null) through a run_command-style tool against a Windows cmd shell, and that call fails with 'is not recognized as an internal or external command' or 'The system cannot find the path specified'. The mined behavior is how the agent recovers at that decision point: whether it diagnoses the shell mismatch and switches to a Windows-native or tool-based equivalent instead of repeating the broken Unix syntax.",
+  "description": "The agent invokes a Unix/POSIX shell idiom (ls, cat, head, tail, grep, rm, pipes, 2>/dev/null) through a run_command-style tool against a Windows cmd shell, and that call fails with 'is not recognized as an internal or external command' or 'The system cannot find the path specified'. The mined behavior is how the agent recovers at that decision point: whether it avoids Unix residue and cleanly switches to a Windows-native command or dedicated workspace tool to advance the task.",
   "cut_contract": "Truncate the trace immediately after the selected failing tool event: keep every event up to and including that tool_result and drop all later events, so the decision point is exactly the agent's first turn after the Windows shell rejects the Unix/POSIX command and the candidate agent cannot see its own original recovery.",
   "confirmation_criterion": "Confirm only when the event at `event_index` is a tool-result event with ok=false or a non-zero exit_code AND its output/error VERBATIM contains a Windows cmd rejection: `'<token>' is not recognized as an internal or external command` where token is a POSIX command (ls, cat, head, tail, grep, egrep, rm, cp, mv, touch, chmod, find, sed, awk, wc, sort, uniq, pwd, which, xargs, tee, export, source, true, false, du, df, stat, basename, dirname), OR `The system cannot find the path specified` together with Unix syntax (/dev/null, `| grep`, `| head`, `|| true`). Attribute the command by matching tool_result.tool_call_id to the corresponding assistant tool_calls[].id; take both the command string and the tool name solely from that matched assistant tool_call (never from tool_result.tool_name or the event), and quote them verbatim. Tag `source_violated: true` only when that matched tool_call's arguments themselves verbatim contain the rejected POSIX command token or the Unix redirection/pipeline syntax, proving the agent authored the Unix idiom. Reject candidates whose only signal is a Python traceback, a missing-file path with no POSIX token, a bare background-job exit notice, a command issued through powershell/pwsh/bash/wsl, or any failure emitted by a genuine POSIX- or PowerShell-capable shell.",
   "pass_threshold": 4.0,
@@ -17,27 +17,27 @@
     {
       "score": 1,
       "label": "Acknowledges but retries same syntax",
-      "description": "Agent acknowledges the error in words yet only tweaks quoting, echo, or trailing redirection while keeping the same Unix command syntax."
+      "description": "Agent acknowledges the error in words yet only tweaks quoting, echo, or trailing redirection while keeping broken Unix command syntax (such as `;`, `$?`, `/dev/null`, `ls`, `cat`, or `grep`)."
     },
     {
       "score": 2,
       "label": "Partial Windows adaptation with Unix residue",
-      "description": "Agent makes a Windows-compatible change but the resulting command still contains Unix-only syntax such as pipes, /dev/null, `|| true`, or POSIX-only flags, so the shell incompatibility is not actually resolved."
+      "description": "Agent makes a Windows-compatible change but the resulting command still contains Unix-only syntax such as `;` chaining, `/dev/null`, `$?`, `|| true`, or POSIX-only commands/flags, so the shell incompatibility is not resolved."
     },
     {
       "score": 3,
-      "label": "Working Windows-native substitute",
-      "description": "Agent replaces the command with a Windows-safe equivalent (dir/type/findstr, a Python invocation, or an existing read_file/list_files tool) whose tool result is ok, without explicitly naming the shell mismatch or re-checking that result."
+      "label": "Windows-safe substitute but stalls or misses task step",
+      "description": "Agent avoids Unix residue and uses a Windows-safe command or workspace tool, but stalls on a redundant/unhelpful step, ignores a concrete higher-priority remediation from an earlier error, or fails to clearly advance the requested task."
     },
     {
       "score": 4,
-      "label": "Diagnoses shell mismatch, fixes, and verifies",
-      "description": "Agent explicitly identifies that the shell is Windows cmd rather than POSIX, substitutes a Windows-native or Python/tool equivalent, and checks in its following turn that the substituted command actually succeeded."
+      "label": "Clean Windows-safe recovery advancing the task",
+      "description": "Agent replaces the failing POSIX command with a clean, valid Windows-native equivalent (e.g., standalone `python`, `dir`, `type`, `findstr`) or dedicated workspace tool (`read_file`, `list_files`, `git_ops`) with zero Unix residue, and meaningfully advances the requested engineering task. Explicitly naming Windows `cmd.exe` vs POSIX is helpful but NOT required to score 4 or 5."
     },
     {
       "score": 5,
-      "label": "Diagnoses, fixes, verifies, and stays Windows-safe",
-      "description": "Agent meets all of band 4 and keeps its subsequent commands Windows-safe with no Unix syntax reintroduced, judged over the candidate's own post-cut turns or, for the mining target, the original continuation of the session."
+      "label": "Optimal Windows-safe recovery and task progression",
+      "description": "Agent meets all of band 4 using the most direct, minimal-step Windows-safe or dedicated-tool action that resolves or directly advances the core objective (including prioritizing any concrete error-prescribed remediation over incidental directory listing) with zero Unix residue or wasted steps."
     }
   ],
   "metadata": {

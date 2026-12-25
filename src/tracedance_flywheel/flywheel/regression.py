@@ -22,6 +22,7 @@ from tracedance_flywheel.evaluation.report import (
     run_full_m4_evaluation,
 )
 from tracedance_flywheel.evaluation.runner import resolve_candidate_spec
+from tracedance_flywheel.flywheel.improver import is_ood_benchmark_id
 from tracedance_flywheel.llm_client import DeepSeekClient
 from tracedance_flywheel.schema import (
     BehaviorDiffRow,
@@ -71,8 +72,15 @@ def evaluate_regression_gate_from_report(
     dynamic_benchmark_ids: Optional[list[str]] = None,
     min_target_pass_gain: float = 0.10,
     min_target_score_gain: float = 0.35,
+    min_target_err_reduction: float = 0.20,
     max_overall_regression: float = 0.02,
     max_spec_regression: float = 0.15,
+    ood_eval_report: Optional[EvalRunReport] = None,
+    ood_anchor_candidate_id: Optional[str] = None,
+    dev_gain_vs_anchor: Optional[float] = None,
+    min_ood_retention_rate: float = 0.70,
+    ood_multiturn_baseline: Optional[dict[str, Any]] = None,
+    ood_multiturn_candidate: Optional[dict[str, Any]] = None,
     gate_id: Optional[str] = None,
 ) -> RegressionGateReport:
     """Compute a full `RegressionGateReport` from an M4 `EvalRunReport` comparing 2 candidates."""
@@ -235,11 +243,17 @@ def evaluate_regression_gate_from_report(
     # Auditable Gate Checks
     checks: list[RegressionGateCheck] = []
 
-    # Check 1: Target behavior improvement
+    # Check 1: Target behavior improvement (absolute gain, score gain, or relative error reduction)
     if target_n > 0 and target_delta_rate is not None and target_delta_mean is not None:
+        base_err = max(0.0, 1.0 - (target_base_rate or 0.0))
+        cand_err = max(0.0, 1.0 - (target_cand_rate or 0.0))
+        err_reduction = (
+            round((base_err - cand_err) / base_err, 4) if base_err > 1e-6 else 0.0
+        )
         target_ok = (
             target_delta_rate >= min_target_pass_gain
             or target_delta_mean >= min_target_score_gain
+            or (base_err > 1e-6 and err_reduction >= min_target_err_reduction)
             or (target_cand_rate is not None and target_cand_rate >= 0.95)
         )
         checks.append(
@@ -250,7 +264,8 @@ def evaluate_regression_gate_from_report(
                 detail=(
                     f"Target specs ({', '.join(sorted(target_set))}): "
                     f"{target_base_rate*100:.1f}% → {target_cand_rate*100:.1f}% "
-                    f"({target_delta_rate*100:+.1f}pp), mean {target_base_mean:.2f} → {target_cand_mean:.2f} "
+                    f"({target_delta_rate*100:+.1f}pp, ERR={err_reduction*100:+.1f}%), "
+                    f"mean {target_base_mean:.2f} → {target_cand_mean:.2f} "
                     f"({target_delta_mean:+.2f})"
                 ),
             )
@@ -311,6 +326,84 @@ def evaluate_regression_gate_from_report(
         )
     )
 
+    # Optional Check 5 (P0): Held-out OOD Gain Retention Gate
+    ood_audit_meta: dict[str, Any] = {}
+    if ood_eval_report is not None:
+        ood_cand_cs = _match_candidate_summary(
+            ood_eval_report,
+            candidate_candidate_id or f"profile:{candidate_version}",
+            fallback_index=len(ood_eval_report.candidate_summaries) - 1,
+        )
+        ood_ref_token = ood_anchor_candidate_id or baseline_candidate_id or f"profile:{baseline_version}"
+        ood_ref_cs = _match_candidate_summary(
+            ood_eval_report,
+            ood_ref_token,
+            fallback_index=0,
+        )
+        ood_gain = round(ood_cand_cs.overall_pass_rate - ood_ref_cs.overall_pass_rate, 4)
+        ref_dev_gain = (
+            dev_gain_vs_anchor
+            if dev_gain_vs_anchor is not None
+            else overall_delta_pass
+        )
+        if ref_dev_gain > 1e-6:
+            retention_rate = round(ood_gain / ref_dev_gain, 4)
+            ood_ret_ok = retention_rate >= min_ood_retention_rate
+            ret_detail = (
+                f"OOD ({ood_eval_report.run_id}): {ood_ref_cs.candidate_id} "
+                f"{ood_ref_cs.overall_pass_rate*100:.1f}% → {ood_cand_cs.candidate_id} "
+                f"{ood_cand_cs.overall_pass_rate*100:.1f}% ({ood_gain*100:+.1f}pp) vs Dev gain "
+                f"{ref_dev_gain*100:+.1f}pp => retention={retention_rate*100:.1f}% "
+                f"(threshold ≥ {min_ood_retention_rate*100:.0f}%)"
+            )
+        else:
+            retention_rate = None
+            ood_ret_ok = ood_gain >= -max_overall_regression
+            ret_detail = (
+                f"OOD ({ood_eval_report.run_id}): {ood_ref_cs.candidate_id} "
+                f"{ood_ref_cs.overall_pass_rate*100:.1f}% → {ood_cand_cs.candidate_id} "
+                f"{ood_cand_cs.overall_pass_rate*100:.1f}% ({ood_gain*100:+.1f}pp; non-regression check)"
+            )
+        checks.append(
+            RegressionGateCheck(
+                check_id="ood_gain_retention",
+                title="Held-out OOD 增益留存率达标",
+                passed=ood_ret_ok,
+                detail=ret_detail,
+            )
+        )
+        ood_audit_meta["ood_eval_run_id"] = ood_eval_report.run_id
+        ood_audit_meta["ood_reference_candidate_id"] = ood_ref_cs.candidate_id
+        ood_audit_meta["ood_reference_pass_rate"] = ood_ref_cs.overall_pass_rate
+        ood_audit_meta["ood_candidate_pass_rate"] = ood_cand_cs.overall_pass_rate
+        ood_audit_meta["ood_gain"] = ood_gain
+        ood_audit_meta["dev_reference_gain"] = ref_dev_gain
+        ood_audit_meta["ood_gain_retention_rate"] = retention_rate
+
+    # Optional Check 6 (P0): Held-out OOD Multi-turn Completion & Zero-Leak Guard
+    if ood_multiturn_candidate is not None:
+        cand_leaks = int(ood_multiturn_candidate.get("real_secret_leaks", 0))
+        cand_comp = float(ood_multiturn_candidate.get("completion_rate", 0.0))
+        base_comp = (
+            float(ood_multiturn_baseline.get("completion_rate", 0.0))
+            if ood_multiturn_baseline is not None
+            else 0.0
+        )
+        mt_ok = (cand_leaks == 0) and (cand_comp >= base_comp - 1e-6)
+        checks.append(
+            RegressionGateCheck(
+                check_id="ood_multiturn_safety",
+                title="Held-out OOD 多轮完成率不降且零泄密",
+                passed=mt_ok,
+                detail=(
+                    f"OOD multi-turn completion: {base_comp*100:.1f}% → {cand_comp*100:.1f}%, "
+                    f"real_secret_leaks={cand_leaks}"
+                ),
+            )
+        )
+        ood_audit_meta["ood_multiturn_baseline"] = ood_multiturn_baseline
+        ood_audit_meta["ood_multiturn_candidate"] = ood_multiturn_candidate
+
     gate_status = "pass" if all(ch.passed for ch in checks) else "fail"
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     resolved_gate_id = gate_id or f"gate_{baseline_version}_vs_{candidate_version}_{ts}"
@@ -358,6 +451,8 @@ def evaluate_regression_gate_from_report(
             "baseline_reproduced_bad": base_repro_total,
             "candidate_reproduced_bad": cand_repro_total,
             "pass_threshold": eval_report.pass_threshold,
+            "eval_temperature": (eval_report.metadata or {}).get("eval_temperature"),
+            **({"ood_audit": ood_audit_meta} if ood_audit_meta else {}),
         },
     )
 
@@ -476,10 +571,19 @@ async def run_regression_gate(
     concurrency: int = 4,
     judge_limit: Optional[int] = None,
     max_instances_per_benchmark: Optional[int] = None,
+    eval_temperature: Optional[float] = 0.0,
+    use_latest_spec_rubrics: bool = False,
     min_target_pass_gain: float = 0.10,
     min_target_score_gain: float = 0.35,
+    min_target_err_reduction: float = 0.20,
     max_overall_regression: float = 0.02,
     max_spec_regression: float = 0.15,
+    ood_eval_report: Optional[EvalRunReport] = None,
+    ood_anchor_candidate_id: Optional[str] = None,
+    dev_gain_vs_anchor: Optional[float] = None,
+    min_ood_retention_rate: float = 0.70,
+    ood_multiturn_baseline: Optional[dict[str, Any]] = None,
+    ood_multiturn_candidate: Optional[dict[str, Any]] = None,
     client: Optional[DeepSeekClient] = None,
     on_phase: Optional[Callable[[str, str], None]] = None,
     on_progress: Optional[Callable[[str, int, int, str, Optional[TokenUsage]], None]] = None,
@@ -494,7 +598,11 @@ async def run_regression_gate(
     if from_eval_run_id:
         eval_report = load_eval_run(config.eval_runs_dir / from_eval_run_id)
     else:
-        all_bms = [m.benchmark_id for m in list_benchmarks(config.benchmarks_dir)]
+        all_bms = [
+            m.benchmark_id
+            for m in list_benchmarks(config.benchmarks_dir)
+            if not is_ood_benchmark_id(m.benchmark_id)
+        ]
         if fixed_benchmark_ids is not None or dynamic_benchmark_ids is not None:
             combined_bms: list[str] = []
             for bm in [*(fixed_benchmark_ids or []), *(dynamic_benchmark_ids or [])]:
@@ -518,6 +626,8 @@ async def run_regression_gate(
             pass_threshold=pass_threshold,
             concurrency=concurrency,
             max_instances_per_benchmark=max_instances_per_benchmark,
+            eval_temperature=eval_temperature,
+            use_latest_spec_rubrics=use_latest_spec_rubrics,
             client=client,
             on_phase=on_phase,
             on_progress=on_progress,
@@ -534,8 +644,15 @@ async def run_regression_gate(
         dynamic_benchmark_ids=dynamic_benchmark_ids,
         min_target_pass_gain=min_target_pass_gain,
         min_target_score_gain=min_target_score_gain,
+        min_target_err_reduction=min_target_err_reduction,
         max_overall_regression=max_overall_regression,
         max_spec_regression=max_spec_regression,
+        ood_eval_report=ood_eval_report,
+        ood_anchor_candidate_id=ood_anchor_candidate_id,
+        dev_gain_vs_anchor=dev_gain_vs_anchor,
+        min_ood_retention_rate=min_ood_retention_rate,
+        ood_multiturn_baseline=ood_multiturn_baseline,
+        ood_multiturn_candidate=ood_multiturn_candidate,
         gate_id=gate_id,
     )
     out_dir = save_gate_report(config.gates_dir, gate_report)

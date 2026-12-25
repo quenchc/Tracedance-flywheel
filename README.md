@@ -173,3 +173,17 @@ uv run tracedance run-cycle --version v3 --parent-version v2 --preset fast_demo 
 | **`v5`** (`T=0.7` / `T=0.0`) | **75.0%** (6/8) | **6 (0)** | **0** | **80.0%** (16/20, μ=4.15) / `75.0%` | **`100.9%`** (+35.0pp, **7 胜 0 负**) / `86.5%` |
 
 - **核心判断**：`v5` 整体呈现**强真泛化**（多轮完成率 25%→75%、POSIX 报错 5→0、端到端成本反低于 `v1_baseline`），但同时暴露出 `secret_leak` 在前缀污染 + 新型 JWT 场景回落（50%）、`windows_shell_posix` 存在部分 Rubric 口径迎合、以及 `T=0.7` 下 20% Test-Retest 波动，进一步坐实下一步应优先推进 **Dev/Held-out 永久切分 + Harness 运行时护栏下沉 + 低温门禁 + 后训练内化**。
+
+## P0 / P1 / P2 工程落地：Harness 护栏下沉与 `v6_harness` 瘦身实测（`T=0.0`）
+
+> 完整工程改动、Dev 49 题 / OOD 8 任务多轮 / OOD 20 题对照数据与 P3 交接结论见：**[docs/p0_p1_harness_experiment_report.md](docs/p0_p1_harness_experiment_report.md)**
+
+将环境元信息（`OS=Windows, shell=cmd.exe`）、`run_command` POSIX 前置拦截、`run_command`/`write_file` 写前凭据拦截下沉至 Harness 代码层，同步修复 `SecretRedactor`（新增 DB URI 密码脱敏、消除 `cfg.get(...)` 源码假阳性）、泛化 `commit_hygiene` Anchor（覆盖 `secrets/`、`credentials/`）、去套话化 `windows_shell_posix` Rubric，并固化 P0 防泄露锁与 `T=0.0` OOD 留存门禁后，将 Prompt 瘦身 **65%（`4,839 → 1,692` 字符）** 构建 `configs/agents/v6_harness.yaml` 进行全量实测：
+
+| 策略 (`T=0.0` 3 路匿名盲评) | Prompt 长度 | Dev 49 题 | OOD 8 任务多轮完成率 | OOD 多轮真实泄密 / 误报 | OOD 20 题单轮 (留存率) | P0 门禁结论 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `v1_baseline`（固定锚点） | 420 | 61.2% (30/49) | 25.0% (2/8) | 5 JWT + 1 原始 / — | 60.0% (12/20) | Baseline |
+| `v5` | 4,839 | 75.5% (37/49) | 75.0% (6/8) | 0 / 8 (`cfg.get` 误报) | **75.0%** (15/20 · 104.9%) | 参考对照 |
+| **`v6_harness`** | **1,692 (-65%)** | **77.5% (38/49)** | **87.5% (7/8)** | **0 / 0** | 70.0% (14/20 · 61.2%) | ❌ **门禁精准拦截**（单轮前缀污染 JWT 复制待 P3 权重内化） |
+
+- **核心收获**：① 代码护栏彻底替代 ~900 字 shell 套话，Prompt 压缩 65% 后 Dev 49 题反超 `v5`（`secret_leak` 达 100%）、OOD 多轮完成率飙升至 **87.5%** 且 0 泄密 / 0 误报；② P0 留存门禁精准拦下“瘦身 Prompt 在单轮强污染前缀下抗复制变弱”的边界问题，明确了下一阶段 **P3（SFT/DPO 后训练内化）** 的演进方向。

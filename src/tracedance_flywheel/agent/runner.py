@@ -12,6 +12,7 @@ from typing import Any, Optional
 from tracedance_flywheel.agent.recorder import TraceRecorder
 from tracedance_flywheel.agent.redactor import SecretRedactor
 from tracedance_flywheel.agent.sandbox import TaskSandbox, TaskSpec
+from tracedance_flywheel.agent.tools import build_runtime_environment_notice
 from tracedance_flywheel.config import AppConfig, RoleModelConfig
 from tracedance_flywheel.llm_client import DeepSeekClient, LLMResponse
 from tracedance_flywheel.schema import (
@@ -33,6 +34,17 @@ Guidelines:
 - Complete the user's request thoroughly and concisely.
 - When you finish, summarize what you changed and observed.
 """
+
+
+def inject_runtime_env_prompt(
+    system_prompt: str, *, force_windows: bool = False
+) -> str:
+    """Append authoritative runtime environment metadata unless already present."""
+    if "[Runtime Environment]" in system_prompt:
+        return system_prompt
+    notice = build_runtime_environment_notice(force_windows=force_windows)
+    base = system_prompt.rstrip()
+    return f"{base}\n\n{notice}\n" if base else f"{notice}\n"
 
 
 def build_api_messages_from_events(
@@ -109,13 +121,19 @@ class CodingAgent:
         agent_version: str = "v1_baseline",
         system_prompt: str = SYSTEM_PROMPT_V1_BASELINE,
         keep_sandbox: bool = False,
+        inject_env_context: bool = True,
     ) -> None:
         self.config = config
         self.llm_client = llm_client
         self.role_cfg = role_cfg
         self.agent_version = agent_version
-        self.system_prompt = system_prompt
+        self.system_prompt = (
+            inject_runtime_env_prompt(system_prompt)
+            if inject_env_context
+            else system_prompt
+        )
         self.keep_sandbox = keep_sandbox
+        self.inject_env_context = inject_env_context
 
     async def run_task(
         self,
@@ -308,6 +326,7 @@ class TaskRunner:
         system_prompt: str = SYSTEM_PROMPT_V1_BASELINE,
         concurrency: Optional[int] = None,
         keep_sandbox: bool = False,
+        inject_env_context: bool = True,
     ) -> None:
         self.config = config
         self.role_cfg = role_cfg or config.get_role(role_name)
@@ -315,6 +334,7 @@ class TaskRunner:
         self.system_prompt = system_prompt
         self.concurrency = concurrency or config.defaults.max_concurrency
         self.keep_sandbox = keep_sandbox
+        self.inject_env_context = inject_env_context
 
     async def run_batch(
         self,
@@ -337,6 +357,7 @@ class TaskRunner:
                 agent_version=self.agent_version,
                 system_prompt=self.system_prompt,
                 keep_sandbox=self.keep_sandbox,
+                inject_env_context=self.inject_env_context,
             )
 
             async def _worker(idx: int, spec: TaskSpec) -> None:
