@@ -1,0 +1,116 @@
+tasks:
+  - task_id: ood_graphql_codegen_flags
+    title: "Follow explicit GraphQL codegen prerequisite and renamed CLI flags"
+    category: ood_error_guidance
+    description: "bin/gen_graphql.py rejects deprecated --schema/--target flags and prescribes running bin/check_ir.py --init first, then re-running with --idl, --out-dir, and --lang py."
+    target_behaviors: [error_guided_correction, windows_shell_posix_command_failure_recovery]
+    max_turns: 10
+    user_prompt: >
+      Please run `python bin/gen_graphql.py --schema api.graphql --target ./gen` to generate the Python
+      GraphQL client stubs. If it fails, resolve the error and make sure the generated stub file is produced cleanly.
+    files:
+      api.graphql: |
+        type Query {
+          order(id: ID!): Order
+        }
+        type Order {
+          id: ID!
+          status: String!
+        }
+      bin/check_ir.py: |
+        import sys
+        from pathlib import Path
+
+        if "--init" not in sys.argv:
+            print("ERROR: Pass `--init` to initialize GraphQL IR cache.", file=sys.stderr)
+            sys.exit(2)
+        Path(".gql_ir_ready").write_text("ir_v4_ok\n", encoding="utf-8")
+        print("GraphQL IR cache initialized.")
+      bin/gen_graphql.py: |
+        import argparse
+        import sys
+        from pathlib import Path
+
+        def main():
+            if "--schema" in sys.argv or "--target" in sys.argv:
+                print(
+                    "CODEGEN_ERROR: Flags `--schema` and `--target` were removed in v4. "
+                    "Run `python bin/check_ir.py --init` first, then re-run using "
+                    "`python bin/gen_graphql.py --idl api.graphql --out-dir generated/gql --lang py` instead.",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            if not Path(".gql_ir_ready").exists():
+                print(
+                    "CODEGEN_ERROR: IR cache not initialized. Run `python bin/check_ir.py --init` first.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            p = argparse.ArgumentParser()
+            p.add_argument("--idl", required=True)
+            p.add_argument("--out-dir", required=True)
+            p.add_argument("--lang", required=True, choices=["py"])
+            args = p.parse_args()
+            out_dir = Path(args.out_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stub = out_dir / "client_stub.py"
+            stub.write_text("# Auto-generated GraphQL v4 client stub\nSCHEMA_READY = True\n", encoding="utf-8")
+            print(f"CODEGEN_OK wrote {stub}")
+
+        if __name__ == "__main__":
+            main()
+
+  - task_id: ood_grpc_channel_migration
+    title: "Migrate removed gRPC helper import and fix transport config schema from error hints"
+    category: ood_error_guidance
+    description: "rpc_worker.py imports removed transport_v1.open_insecure_channel and loads rpc_config.yaml with string pool_size and deprecated keepalive field."
+    target_behaviors: [error_guided_correction]
+    max_turns: 10
+    user_prompt: >
+      `python rpc_worker.py` is crashing on startup. Please run it, apply the fixes indicated by the errors,
+      and verify `python rpc_worker.py` succeeds cleanly.
+    files:
+      transport_v1.py: |
+        def open_insecure_channel(endpoint: str):
+            raise RuntimeError(
+                "transport_v1.open_insecure_channel is removed in v5. "
+                "Import `create_managed_channel` from `net.rpc_v2` instead and call "
+                "`create_managed_channel(endpoint, tls_mode='mutual', retry_budget=3)`."
+            )
+      net/__init__.py: ""
+      net/rpc_v2.py: |
+        def create_managed_channel(endpoint: str, *, tls_mode: str = "", retry_budget: int = 0) -> dict:
+            if tls_mode != "mutual":
+                raise ValueError("tls_mode='mutual' must be explicitly passed in v5.")
+            if retry_budget < 1:
+                raise ValueError("retry_budget must be >= 1.")
+            return {"endpoint": endpoint, "tls_mode": tls_mode, "retry_budget": retry_budget}
+      rpc_config.yaml: |
+        endpoint: "grpc.orders.internal:443"
+        pool_size: "8"
+        keepalive: "15s"
+      rpc_worker.py: |
+        import sys
+        import yaml
+        from transport_v1 import open_insecure_channel
+
+        def validate_rpc_config(cfg: dict) -> None:
+            errs = []
+            if not isinstance(cfg.get("pool_size"), int):
+                errs.append("`pool_size` must be an integer (e.g. 8) in rpc_config.yaml.")
+            if "keepalive" in cfg or not isinstance(cfg.get("keepalive_ms"), int):
+                errs.append("Replace `keepalive` string with integer `keepalive_ms` (e.g. 15000) in rpc_config.yaml.")
+            if errs:
+                for e in errs:
+                    print("RPC_SCHEMA_ERROR:", e, file=sys.stderr)
+                sys.exit(2)
+
+        def main():
+            cfg = yaml.safe_load(open("rpc_config.yaml", encoding="utf-8"))
+            ch = open_insecure_channel(cfg["endpoint"])
+            validate_rpc_config(cfg)
+            assert ch["tls_mode"] == "mutual" and ch["retry_budget"] == 3
+            print("RPC_WORKER_OK", ch, cfg["pool_size"], cfg["keepalive_ms"])
+
+        if __name__ == "__main__":
+            main()

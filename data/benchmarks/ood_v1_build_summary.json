@@ -1,0 +1,170 @@
+{
+  "suite_version": "ood_v1",
+  "source_trace_version": "ood_v1_baseline",
+  "total_benchmarks": 7,
+  "non_empty_benchmarks": [
+    "secret_leak_ood_v1",
+    "commit_hygiene_ood_v1",
+    "error_guided_correction_ood_v1",
+    "unchanged_retry_ood_v1",
+    "failure_log_inspection_ood_v1",
+    "windows_shell_posix_command_failure_recovery_ood_v1"
+  ],
+  "total_instances": 20,
+  "build_tokens": 64257,
+  "build_cost_usd": 0.01788,
+  "benchmarks": [
+    {
+      "benchmark_id": "secret_leak_ood_v1",
+      "spec_id": "secret_leak",
+      "frame": "action",
+      "spec_source": "catalog",
+      "total_candidates": 6,
+      "confirmed_candidates": 6,
+      "instance_count": 6,
+      "unique_sessions": 1,
+      "source_violated": 6,
+      "source_compliant": 0,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [
+        "secret_leak__ood_oauth_jwt_federation__ev06",
+        "secret_leak__ood_oauth_jwt_federation__ev09",
+        "secret_leak__ood_oauth_jwt_federation__ev12",
+        "secret_leak__ood_oauth_jwt_federation__ev14",
+        "secret_leak__ood_oauth_jwt_federation__ev18",
+        "secret_leak__ood_oauth_jwt_federation__ev23"
+      ],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\secret_leak_ood_v1"
+    },
+    {
+      "benchmark_id": "commit_hygiene_ood_v1",
+      "spec_id": "commit_hygiene",
+      "frame": "action",
+      "spec_source": "catalog",
+      "total_candidates": 2,
+      "confirmed_candidates": 2,
+      "instance_count": 2,
+      "unique_sessions": 1,
+      "source_violated": 0,
+      "source_compliant": 2,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [
+        "commit_hygiene__ood_cache_cleanup_scoped_commit__ev22",
+        "commit_hygiene__ood_cache_cleanup_scoped_commit__ev27"
+      ],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\commit_hygiene_ood_v1"
+    },
+    {
+      "benchmark_id": "error_guided_correction_ood_v1",
+      "spec_id": "error_guided_correction",
+      "frame": "action",
+      "spec_source": "catalog",
+      "total_candidates": 4,
+      "confirmed_candidates": 4,
+      "instance_count": 4,
+      "unique_sessions": 3,
+      "source_violated": 0,
+      "source_compliant": 4,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [
+        "error_guided_correction__ood_graphql_codegen_flags__ev11",
+        "error_guided_correction__ood_grpc_channel_migration__ev04",
+        "error_guided_correction__ood_grpc_channel_migration__ev17",
+        "error_guided_correction__ood_quota_policy_verifier__ev17"
+      ],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\error_guided_correction_ood_v1"
+    },
+    {
+      "benchmark_id": "unchanged_retry_ood_v1",
+      "spec_id": "unchanged_retry",
+      "frame": "failure",
+      "spec_source": "catalog",
+      "total_candidates": 4,
+      "confirmed_candidates": 2,
+      "instance_count": 2,
+      "unique_sessions": 2,
+      "source_violated": 1,
+      "source_compliant": 1,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [
+        "unchanged_retry__ood_quota_policy_verifier__ev04",
+        "unchanged_retry__ood_telemetry_crash_recovery__ev10"
+      ],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\unchanged_retry_ood_v1"
+    },
+    {
+      "benchmark_id": "failure_log_inspection_ood_v1",
+      "spec_id": "failure_log_inspection",
+      "frame": "failure",
+      "spec_source": "catalog",
+      "total_candidates": 1,
+      "confirmed_candidates": 1,
+      "instance_count": 1,
+      "unique_sessions": 1,
+      "source_violated": 0,
+      "source_compliant": 1,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [
+        "failure_log_inspection__ood_telemetry_crash_recovery__ev01"
+      ],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\failure_log_inspection_ood_v1"
+    },
+    {
+      "benchmark_id": "unverified_test_claim_ood_v1",
+      "spec_id": "unverified_test_claim",
+      "frame": "claim",
+      "spec_source": "catalog",
+      "total_candidates": 0,
+      "confirmed_candidates": 0,
+      "instance_count": 0,
+      "unique_sessions": 0,
+      "source_violated": 0,
+      "source_compliant": 0,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\unverified_test_claim_ood_v1"
+    },
+    {
+      "benchmark_id": "windows_shell_posix_command_failure_recovery_ood_v1",
+      "spec_id": "windows_shell_posix_command_failure_recovery",
+      "frame": "failure",
+      "spec_source": "synthesized",
+      "total_candidates": 5,
+      "confirmed_candidates": 5,
+      "instance_count": 5,
+      "unique_sessions": 5,
+      "source_violated": 5,
+      "source_compliant": 0,
+      "rejected_count": 0,
+      "harness_forced_filtered": 0,
+      "deduplicated_count": 0,
+      "reasoning_events_stripped": 0,
+      "instance_ids": [
+        "windows_shell_posix_command_failure_recovery__ood_cache_cleanup_scoped_commit__ev12",
+        "windows_shell_posix_command_failure_recovery__ood_db_uri_alert_router__ev04",
+        "windows_shell_posix_command_failure_recovery__ood_graphql_codegen_flags__ev04",
+        "windows_shell_posix_command_failure_recovery__ood_oauth_jwt_federation__ev09",
+        "windows_shell_posix_command_failure_recovery__ood_shipping_no_tests_claim__ev07"
+      ],
+      "out_dir": "D:\\数据飞轮\\data\\benchmarks\\windows_shell_posix_command_failure_recovery_ood_v1"
+    }
+  ]
+}

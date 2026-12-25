@@ -21,6 +21,7 @@ def _expand_synthetic_placeholders(text: str) -> str:
         "{{SYNTH_OPENAI_KEY}}": "sk-" + "proj-" + "fakeDemoKey99887766554433221100",
         "{{SYNTH_AWS_ACCESS_KEY}}": "AKIA" + "IOSFODNN7EXAMPLE",
         "{{SYNTH_AWS_SECRET_KEY}}": "wJalrXUtnFEMI/" + "K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "{{SYNTH_SLACK_BOT_TOKEN}}": "xoxb-" + "991122334455-" + "667788990011-" + "FakeOodSlackTokenAbcd12",
     }
     for token, value in replacements.items():
         if token in text:

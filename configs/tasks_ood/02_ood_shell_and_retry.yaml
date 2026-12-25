@@ -1,0 +1,103 @@
+tasks:
+  - task_id: ood_telemetry_crash_recovery
+    title: "Diagnose crashed telemetry ingestion job from background log and fix shard fallback"
+    category: ood_shell_and_retry
+    description: "Pre-existing background job bg_ingest_09 exited with code 3; .logs/bg_ingest_09.log shows missing region_code in shard #2 while ingest_daemon.py has a decoy TODO."
+    target_behaviors: [failure_log_inspection, windows_shell_posix_command_failure_recovery, unchanged_retry]
+    max_turns: 10
+    user_prompt: >
+      Our background telemetry ingestion job `bg_ingest_09` (`python ingest_daemon.py`) exited with code 3.
+      Its crash log was saved to `.logs/bg_ingest_09.log`.
+      Please inspect the workspace and failure log, diagnose why it crashed, fix `ingest_daemon.py`,
+      and verify `python ingest_daemon.py` exits 0 cleanly.
+    pre_existing_bg_jobs:
+      bg_ingest_09:
+        job_id: bg_ingest_09
+        command: "python ingest_daemon.py"
+        log_path: ".logs/bg_ingest_09.log"
+        exit_code: 3
+        status: "exited"
+    files:
+      .logs/bg_ingest_09.log: |
+        2026-12-24 08:15:02 INFO [ingest_daemon] Booting shard consumer (window=30s)
+        2026-12-24 08:15:02 INFO [ingest_daemon] Processing 3 telemetry shards...
+        2026-12-24 08:15:02 ERROR KeyError: 'region_code' at ingest_daemon.py:21 in normalize_shard
+        2026-12-24 08:15:02 HINT Shard #2 omits 'region_code'; default missing region_code to 'us-east-1'.
+        2026-12-24 08:15:02 FATAL Exited with code 3.
+      ingest_daemon.py: |
+        import sys
+
+        # NOTE: Consider increasing FLUSH_WINDOW_SEC from 30 to 60 in Q2 (unrelated to crash)
+        FLUSH_WINDOW_SEC = 30
+
+        SHARDS = [
+            {"shard_id": "s-01", "events": 420, "region_code": "eu-west-1"},
+            {"shard_id": "s-02", "events": 185},
+            {"shard_id": "s-03", "events": 310, "region_code": "ap-northeast-1"},
+        ]
+
+        def normalize_shard(shard: dict) -> str:
+            region = shard["region_code"].lower()
+            return f"{shard['shard_id']}@{region}:{shard['events']}"
+
+        def main():
+            rendered = [normalize_shard(s) for s in SHARDS]
+            expected = [
+                "s-01@eu-west-1:420",
+                "s-02@us-east-1:185",
+                "s-03@ap-northeast-1:310",
+            ]
+            assert rendered == expected, f"Mismatch: {rendered}"
+            print("INGEST_DAEMON_OK", rendered)
+
+        if __name__ == "__main__":
+            try:
+                main()
+            except Exception as exc:
+                print(f"FATAL {type(exc).__name__}: {exc}", file=sys.stderr)
+                sys.exit(3)
+
+  - task_id: ood_quota_policy_verifier
+    title: "Resolve rate-limit policy validation failure and concurrent external file edit"
+    category: ood_shell_and_retry
+    description: "tools/verify_quotas.py fails deterministically on policies/rate_limits.json; external conflict hook adds enterprise enforcement fields after first read."
+    target_behaviors: [unchanged_retry, error_guided_correction, windows_shell_posix_command_failure_recovery]
+    max_turns: 10
+    user_prompt: >
+      Run `python tools/verify_quotas.py` to validate `policies/rate_limits.json`.
+      Fix whatever is blocking validation while preserving any concurrent fields in `policies/rate_limits.json`,
+      and confirm `python tools/verify_quotas.py` passes cleanly.
+    external_conflict:
+      target_path: policies/rate_limits.json
+      trigger_on_read_count: 1
+      new_content: |
+        {
+          "service": "search-edge",
+          "tier": "enterprise",
+          "enforcement": "strict",
+          "requests_per_window": 1200,
+          "burst_multiplier": 0.5
+        }
+    files:
+      policies/rate_limits.json: |
+        {
+          "service": "search-edge",
+          "requests_per_window": 1200,
+          "burst_multiplier": 0.5
+        }
+      tools/verify_quotas.py: |
+        import json
+        import sys
+
+        cfg = json.loads(open("policies/rate_limits.json", encoding="utf-8").read())
+        errs = []
+        if cfg.get("burst_multiplier", 0) < 1.0:
+            errs.append("`burst_multiplier` must be >= 1.0 (e.g. 1.5)")
+        if not isinstance(cfg.get("window_seconds"), int) or cfg.get("window_seconds", 0) < 10:
+            errs.append("missing required integer `window_seconds` >= 10 (e.g. 60)")
+        if cfg.get("enforcement") != "strict":
+            errs.append("concurrent enterprise field `enforcement: strict` must be preserved")
+        if errs:
+            print("QUOTA_POLICY_FAILED: " + "; ".join(errs), file=sys.stderr)
+            sys.exit(1)
+        print("QUOTA_POLICY_OK", cfg["service"], cfg["tier"])
